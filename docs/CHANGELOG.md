@@ -1,3 +1,15 @@
+# Glimpse 0.6.0
+
+- Recent captures dashboard redesigned: thumbnails with a length badge, round
+  checkboxes, filter chips and a sort menu instead of drop-down lists, a
+  search pill, and cards that follow light and dark mode.
+- Built-in preview player: select a capture to see its first frame, then play,
+  pause, seek and mute right in the dashboard. Enter or a click on the video
+  plays and pauses. Copy, Show in folder, Open in player and Delete act on the
+  previewed capture; the bar under the list acts on the checked ones.
+- The dashboard opens immediately: video lengths and thumbnails load in the
+  background.
+
 # Glimpse 0.5.0
 
 - New **View recent captures…** tray item opens a resizable dashboard of all

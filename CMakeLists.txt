@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 # The one place the version lives. The Release workflow checks it matches the
 # version you type when publishing, and it flows into the EXE, installer and app.
-project(Glimpse VERSION 0.5.0 DESCRIPTION "Instant screen recorder" LANGUAGES CXX)
+project(Glimpse VERSION 0.6.0 DESCRIPTION "Instant screen recorder" LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -33,7 +33,7 @@ configure_file(src/version.h.in "${GLIMPSE_GENERATED}/version.h" @ONLY)
 configure_file(src/app.manifest.in "${GLIMPSE_GENERATED}/app.manifest" @ONLY)
 configure_file(src/resources.rc.in "${GLIMPSE_GENERATED}/resources.rc" @ONLY)
 
-add_executable(Glimpse WIN32 src/app.cpp src/capture.cpp src/audio.cpp "${GLIMPSE_GENERATED}/resources.rc")
+add_executable(Glimpse WIN32 src/app.cpp src/capture.cpp src/audio.cpp src/preview.cpp "${GLIMPSE_GENERATED}/resources.rc")
 target_include_directories(Glimpse PRIVATE src "${GLIMPSE_GENERATED}")
 target_compile_definitions(Glimpse PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_compile_options(Glimpse PRIVATE /W4 /permissive- /EHsc /utf-8 /Zc:__cplusplus)
