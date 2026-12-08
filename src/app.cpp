@@ -1793,8 +1793,8 @@ LRESULT drawLibraryRow(NMLVCUSTOMDRAW* cd) {
     const float cy=(rc.top+rc.bottom)/2.f;
     const gp::RectF thumb(float(rc.left+s(44)),cy-scalef(w,29.f),scalef(w,103.f),scalef(w,58.f));
     std::wstring badge=e.info.seconds>=0?formatLength(e.info.seconds):L"";
-    HFONT small=propFont(w,L"GlimpseSmall");
-    SIZE badgeSize=badge.empty()?SIZE{}:textSize(dc,small,badge);
+    HFONT smallFont=propFont(w,L"GlimpseSmall");
+    SIZE badgeSize=badge.empty()?SIZE{}:textSize(dc,smallFont,badge);
     RECT badgeRect{int(thumb.GetRight())-s(6)-badgeSize.cx-s(10),int(thumb.GetBottom())-s(6)-s(18),int(thumb.GetRight())-s(6),int(thumb.GetBottom())-s(6)};
     {
         gp::Graphics g(dc); smooth(g);
@@ -1813,10 +1813,10 @@ LRESULT drawLibraryRow(NMLVCUSTOMDRAW* cd) {
         RECT t{int(thumb.X),int(thumb.Y),int(thumb.GetRight()),int(thumb.GetBottom())};
         drawText(dc,propFont(w,L"GlimpseIcons"),RGB(110,110,122),L"\xE714",t,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     }
-    if(!badge.empty()) drawText(dc,small,White,badge,badgeRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    if(!badge.empty()) drawText(dc,smallFont,White,badge,badgeRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     const int x=int(thumb.GetRight())+s(14);
     drawText(dc,propFont(w,L"GlimpseBold"),fg,e.info.name,{x,int(cy)-s(22),rc.right-s(12),int(cy)},DT_LEFT|DT_BOTTOM|DT_SINGLELINE|DT_END_ELLIPSIS);
-    drawText(dc,small,muted,formatDate(e.info.modified)+L"  ·  "+formatSize(e.info.bytes),{x,int(cy)+s(3),rc.right-s(12),int(cy)+s(22)},DT_LEFT|DT_TOP|DT_SINGLELINE|DT_END_ELLIPSIS);
+    drawText(dc,smallFont,muted,formatDate(e.info.modified)+L"  ·  "+formatSize(e.info.bytes),{x,int(cy)+s(3),rc.right-s(12),int(cy)+s(22)},DT_LEFT|DT_TOP|DT_SINGLELINE|DT_END_ELLIPSIS);
     return CDRF_SKIPDEFAULT;
 }
 // Dashboard buttons: filter chips, a round play button, icon-only and text buttons.
@@ -1917,7 +1917,7 @@ void layoutLibrary(HWND w) {
     const int pl=L.preview.left+s(16), pr=L.preview.right-s(16);
     const int actionsY=bottom-s(16)-s(36);
     const int metaY=actionsY-s(18)-s(20), nameY=metaY-s(26), controlsY=nameY-s(14)-s(40);
-    L.video={pl,L.preview.top+s(16),pr,std::max(L.preview.top+s(120),controlsY-s(12))};
+    L.video={pl,L.preview.top+s(16),pr,std::max(int(L.preview.top)+s(120),controlsY-s(12))};
     SetWindowPos(libraryVideo,nullptr,L.video.left,L.video.top,L.video.right-L.video.left,L.video.bottom-L.video.top,SWP_NOZORDER|SWP_NOACTIVATE);
     place(LibPlayPause,pl,controlsY,s(40),s(40));
     place(LibMute,pr-s(36),controlsY+s(2),s(36),s(36));

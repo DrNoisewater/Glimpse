@@ -1,6 +1,6 @@
 #include "preview.hpp"
-#include <d3d10.h> // ID3D10Multithread
 #include <d3d11.h>
+#include <d3d10.h> // ID3D10Multithread
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #undef GetCurrentTime // winbase.h macro; collides with IMFMediaEngine::GetCurrentTime
