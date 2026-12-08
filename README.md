@@ -74,7 +74,11 @@ has already been encoded.
 
 Right-click the tray icon for New Recording, Recent Captures (last ten), Open
 Captures Folder, Settings, or Exit. Clicking a recent capture opens its share
-panel. Settings offers the shortcut, folder, quality, frame-rate ceiling,
+panel. **View recent captures…** opens a dashboard of every
+capture in the folder: search by name, filter by age, size and length, sort by
+any column, and tick checkboxes to copy, drag out, show in Explorer or delete
+several at once (deleted captures go to the Recycle Bin). Double-click or
+**Play** opens a capture in your video player. Settings offers the shortcut, folder, quality, frame-rate ceiling,
 opt-in sign-in startup, audio defaults and software-encoding compatibility mode.
 
 ## Narration, mixing and volume

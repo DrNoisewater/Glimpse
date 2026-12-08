@@ -95,3 +95,17 @@ and a representative capture. No rows above are marked passed in this delivery.
 - Silent sessions show disabled audio controls with an explanation in tooltips.
 - Keyboard slider adjustment, focus indicators, screen-reader names, contrast,
   and Windows 10 rounded-corner fallback.
+
+## Recent captures dashboard
+
+- Tray → View recent captures… opens one window (a second click focuses it);
+  it appears in the taskbar and survives settings changes and new captures
+  (the list refreshes, checks are kept).
+- Light and dark mode, 100%–200% DPI and moving between monitors; resize to
+  the minimum size without overlapping controls.
+- Search, each filter and combined filters; column sorting both ways.
+- Check several, Delete: one confirmation, files land in the Recycle Bin with
+  their .metrics.txt sidecars. Deleting the capture shown in the share panel
+  closes the panel. A file open in a player reports Windows' own error and stays.
+- Copy and drag several checked rows into Explorer and an upload box.
+- Play, double-click and Enter open the highlighted capture.
