@@ -1,4 +1,4 @@
-# Unreleased
+# Glimpse 0.5.0
 
 - New **View recent captures…** tray item opens a resizable dashboard of all
   captures: name search; age, size and length filters (e.g. "Older than 30
@@ -6,6 +6,37 @@
   Play, Copy, drag out, Show in folder, and Delete to the Recycle Bin (with the
   diagnostics sidecar). Keys: Enter plays, Delete deletes, Ctrl+A checks all
   shown, F5 refreshes, Escape closes.
+# Glimpse 0.4.0
+
+- Records Stagehand's sound. Stagehand (the guitar app) takes the speakers for
+  itself, so Windows gave Glimpse silence. Now, whenever Stagehand is open,
+  Glimpse records Stagehand's own sound (the song, the guitar, drums, the voice)
+  straight from Stagehand, with nothing to set: even with audio set to Silent.
+  The System sound button, slider and meter control it during the recording.
+  If Stagehand's sound engine isn't running, ordinary system audio is used.
+  Needs Stagehand 4.32.0 or later. This is temporary and will be removed later.
+
+# Glimpse 0.3.3
+
+- Glimpse now checks for updates by itself 15 seconds after it starts. If a
+  newer version exists, a tray notification offers it (click to install) and the
+  tray menu shows **Install Glimpse x.y.z…**. Nothing is shown when you're up to
+  date or offline, and no notification appears during a recording.
+
+# Glimpse 0.3.2
+
+- New **Check for updates…** item in the tray menu. If a newer release exists,
+  one click installs it: Glimpse downloads the installer, verifies its SHA-256
+  checksum against GitHub's, closes, updates silently and reopens. The portable
+  zip opens the download page instead. It also tells you when you're up to date
+  or the check couldn't connect.
+
+- A microphone or sound output that another app holds in exclusive mode (or
+  that is blocked, missing or unplugged) no longer stops the recording. Glimpse
+  keeps recording, fills that source with silence, shows a tray message saying
+  which source is missing and why, and picks it back up automatically once it's
+  free. The saved-file summary says "without microphone" or "mic gaps" when
+  that happened.
 
 # Glimpse 0.3.1
 

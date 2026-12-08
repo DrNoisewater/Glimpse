@@ -1,4 +1,4 @@
-# Glimpse 0.3.0
+# Glimpse 0.5.0
 
 A small, local Windows region recorder for Noisewater Labs. Native C++20 / Win32,
 Windows.Graphics.Capture, Direct3D 11 and Media Foundation. No browser runtime,
@@ -73,12 +73,19 @@ change, device error, or session lock stops capture and attempts to save what
 has already been encoded.
 
 Right-click the tray icon for New Recording, Recent Captures (last ten), Open
-Captures Folder, Settings, or Exit. Clicking a recent capture opens its share
+Captures Folder, Settings, Check for updates, or Exit. Clicking a recent capture opens its share
 panel. **View recent captures…** opens a dashboard of every
 capture in the folder: search by name, filter by age, size and length, sort by
 any column, and tick checkboxes to copy, drag out, show in Explorer or delete
 several at once (deleted captures go to the Recycle Bin). Double-click or
-**Play** opens a capture in your video player. Settings offers the shortcut, folder, quality, frame-rate ceiling,
+**Play** opens a capture in your video player. **Check for updates** asks GitHub for the latest release (sending only a
+"Glimpse/version" user agent). Glimpse also does this quietly 15 seconds after it
+starts and only speaks up, with a clickable tray notification, when there's a
+newer version. If it's newer, click **Yes** to install it: Glimpse
+downloads the installer, checks it against the SHA-256 checksum GitHub publishes
+for it, closes, updates silently and reopens, keeping your settings. If a recording
+is running, the update waits and the menu shows **Install update** for afterwards. The
+portable zip can't update itself, so it opens the download page instead. Settings offers the shortcut, folder, quality, frame-rate ceiling,
 opt-in sign-in startup, audio defaults and software-encoding compatibility mode.
 
 ## Narration, mixing and volume
@@ -107,9 +114,23 @@ The narration and playback audio are mixed into the resulting MP4.
   can still distort; reduce levels if the meters reach amber/red.
 - Muting releases that endpoint. Pause discards audio rather than saving it;
   an enabled microphone may still show Windows’ microphone-use indicator.
-- If a selected device cannot open or is disconnected, the app reports the
-  problem and attempts to save the usable recording. Device hot-swapping and
-  a dedicated device picker are not implemented; choose defaults in Windows.
+- If an audio source can't be opened or drops out mid-recording, the recording
+  keeps going: that source is recorded as silence, Glimpse shows a tray message
+  saying why, retries every 2 seconds, and resumes it automatically once it's free.
+  The saved-file summary notes "without microphone" or "mic gaps" when that happened.
+- Apps that take **exclusive control** of a device (some music and live-audio
+  apps do this for low latency) lock everyone else out; Windows doesn't let any
+  other app read that device until they let go. To record it alongside such an
+  app, set that app to shared mode, or in Windows open Sound settings → the
+  device → Properties → Advanced and untick *Allow applications to take
+  exclusive control of this device*. A different microphone also works if the app
+  only holds one device. Device hot-swapping and a dedicated device picker are
+  not implemented; choose defaults in Windows.
+- **Stagehand** (temporary): whenever Stagehand 4.32.0+ is open, Glimpse records
+  Stagehand's own sound straight from it, even when audio is set to Silent, since
+  Stagehand holds the speakers exclusively and system audio would be silent. The
+  System sound button, slider and meter control it. If Stagehand's sound engine
+  isn't running, ordinary system audio is used instead.
 - This records narration **while capturing**. It is not an editor for adding
   voiceover to an existing video file afterward.
 
