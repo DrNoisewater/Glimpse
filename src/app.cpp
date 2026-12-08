@@ -1,4 +1,5 @@
 #include "capture.hpp"
+#include "library.hpp"
 #include "version.h"
 #include "update_policy.hpp"
 #include <windowsx.h>
@@ -13,6 +14,7 @@
 #include <bcrypt.h>
 #include <winrt/base.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -27,13 +29,16 @@ using namespace glimpse;
 namespace fs=std::filesystem;
 namespace gp=Gdiplus;
 namespace {
-constexpr UINT TrayMessage=WM_APP+1, New=100, Recent=101, Folder=102, Settings=103, Exit=104, CheckUpdates=105;
+constexpr UINT TrayMessage=WM_APP+1, New=100, Recent=101, Folder=102, Settings=103, Exit=104, CheckUpdates=105, Library=106;
 constexpr UINT WM_UPDATE_RESULT=WM_APP+13; // lParam: heap UpdateResult* the receiver deletes
 constexpr UINT WM_UPDATE_DOWNLOADED=WM_APP+14; // lParam: heap DownloadResult* the receiver deletes
 constexpr UINT Record=200, Pause=201, Cancel=202, Copy=203, Reveal=204, Drag=205;
 constexpr UINT Mic=206, SystemAudio=207, Dismiss=208, MicVolume=210, SystemVolume=211;
 constexpr UINT AudioMenuBase=400, ToastTimer=4, StartupUpdateTimer=5;
 constexpr UINT StartupUpdateDelayMs=15000; // Let Glimpse (and sign-in) settle before going online.
+// Recent captures dashboard controls.
+constexpr UINT LibPlay=500, LibCopy=501, LibReveal=502, LibDelete=503, LibRefresh=504, LibCheckAll=505, LibCheckNone=506;
+constexpr UINT LibSearch=510, LibAge=511, LibSize=512, LibLength=513, LibList=514, LibStatus=515;
 constexpr UINT Save=300, Browse=301, RecentBase=1000;
 constexpr UINT Hotkey=1, RetryCopy=2, ClockTimer=3;
 enum class State { Idle, Selecting, Ready, Starting, Recording, Paused, Saving };
@@ -54,6 +59,14 @@ Recorder recorder;
 NOTIFYICONDATAW tray{sizeof(tray)};
 fs::path latestFile, configPath;
 std::vector<fs::path> recentFiles;
+HWND libraryWindow{}, libraryList{};
+struct LibraryEntry { fs::path path; CaptureInfo info; bool checked{}; };
+std::vector<LibraryEntry> library;   // every capture in the folder
+std::vector<size_t> libraryShown;    // indices into `library`, one per list row, in row order
+SortKey librarySort=SortKey::Date;
+bool libraryDescending=true, libraryFilling{};
+void showLibrary();
+void refreshLibrary();
 std::wstring shareSummary, statusOverride;
 int copyAttempts{};
 unsigned liveAudio{};
@@ -343,21 +356,26 @@ void openFolder(const fs::path& file={}) {
     if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",config.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
         error(L"The captures folder could not be opened.");
 }
-HGLOBAL fileDrop(const fs::path& file) {
-    auto path=file.wstring(); size_t bytes=sizeof(DROPFILES)+(path.size()+2)*sizeof(wchar_t);
+HGLOBAL fileDrop(const std::vector<fs::path>& files) {
+    std::wstring list; // each path ends in a null; the list ends in another
+    for(auto& f:files) { list+=f.wstring(); list.push_back(L'\0'); }
+    list.push_back(L'\0'); size_t bytes=sizeof(DROPFILES)+list.size()*sizeof(wchar_t);
     HGLOBAL block=GlobalAlloc(GHND,bytes); if(!block) return nullptr;
     auto drop=static_cast<DROPFILES*>(GlobalLock(block)); if(!drop) { GlobalFree(block); return nullptr; }
     drop->pFiles=sizeof(DROPFILES); drop->fWide=TRUE;
-    memcpy(reinterpret_cast<BYTE*>(drop)+sizeof(DROPFILES),path.c_str(),(path.size()+1)*sizeof(wchar_t));
+    memcpy(reinterpret_cast<BYTE*>(drop)+sizeof(DROPFILES),list.data(),list.size()*sizeof(wchar_t));
     GlobalUnlock(block); return block;
+}
+bool copyFiles(HWND owner,const std::vector<fs::path>& files) {
+    HGLOBAL data=fileDrop(files); if(!data) return false;
+    if(!OpenClipboard(owner)) { GlobalFree(data); return false; }
+    bool ok=EmptyClipboard()!=FALSE && SetClipboardData(CF_HDROP,data)!=nullptr;
+    CloseClipboard(); if(!ok) GlobalFree(data); return ok;
 }
 bool copyFile() {
     std::error_code ec;
     if(latestFile.empty() || !fs::exists(latestFile,ec)) return false;
-    HGLOBAL data=fileDrop(latestFile); if(!data) return false;
-    if(!OpenClipboard(mainWindow)) { GlobalFree(data); return false; }
-    bool ok=EmptyClipboard()!=FALSE && SetClipboardData(CF_HDROP,data)!=nullptr;
-    CloseClipboard(); if(!ok) GlobalFree(data); return ok;
+    return copyFiles(mainWindow,{latestFile});
 }
 void startClipboardCopy() {
     KillTimer(mainWindow,RetryCopy);
@@ -382,22 +400,38 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
 };
-void dragFile() {
-    std::error_code ec;
-    if(latestFile.empty() || !fs::exists(latestFile,ec)) return;
-    PIDLIST_ABSOLUTE full{};
-    if(FAILED(SHParseDisplayName(latestFile.c_str(),nullptr,&full,0,nullptr))) return;
-    auto parent=ILCloneFull(full);
-    if(!parent) { CoTaskMemFree(full); return; }
-    PCUITEMID_CHILD item=ILFindLastID(full); ILRemoveLastID(parent);
+// Absolute ID lists for files in one folder; frees them when it goes away.
+struct ItemList {
+    PIDLIST_ABSOLUTE folder{}; std::vector<PIDLIST_ABSOLUTE> full; std::vector<PCUITEMID_CHILD> children;
+    explicit ItemList(const std::vector<fs::path>& files) {
+        for(auto& f:files) {
+            PIDLIST_ABSOLUTE p{};
+            if(SUCCEEDED(SHParseDisplayName(f.c_str(),nullptr,&p,0,nullptr))) { full.push_back(p); children.push_back(ILFindLastID(p)); }
+        }
+        if(!full.empty() && (folder=ILCloneFull(full.front()))) ILRemoveLastID(folder);
+    }
+    ~ItemList() { for(auto p:full) CoTaskMemFree(p); CoTaskMemFree(folder); }
+    ItemList(const ItemList&)=delete; ItemList& operator=(const ItemList&)=delete;
+};
+void dragFiles(const std::vector<fs::path>& files) {
+    ItemList items(files); if(!items.folder) return;
     winrt::com_ptr<IDataObject> data;
-    HRESULT hr=SHCreateDataObject(parent,1,&item,nullptr,IID_IDataObject,data.put_void());
+    HRESULT hr=SHCreateDataObject(items.folder,UINT(items.children.size()),items.children.data(),nullptr,IID_IDataObject,data.put_void());
     if(SUCCEEDED(hr)) {
         winrt::com_ptr<IDropSource> source; source.attach(new DropSource()); DWORD effect=0;
         sharingDrag=true; DoDragDrop(data.get(),source.get(),DROPEFFECT_COPY,&effect); sharingDrag=false;
         toastUntil=GetTickCount64()+12000;
     }
-    CoTaskMemFree(parent); CoTaskMemFree(full);
+}
+void dragFile() {
+    std::error_code ec;
+    if(latestFile.empty() || !fs::exists(latestFile,ec)) return;
+    dragFiles({latestFile});
+}
+void revealFiles(const std::vector<fs::path>& files) {
+    if(files.size()==1) { openFolder(files.front()); return; }
+    ItemList items(files);
+    if(!items.folder || FAILED(SHOpenFolderAndSelectItems(items.folder,UINT(items.children.size()),items.children.data(),0))) openFolder();
 }
 LRESULT CALLBACK dragProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR) {
     if(msg==WM_LBUTTONDOWN) {
@@ -886,6 +920,7 @@ void saveSettings() {
     try {
         fs::create_directories(next.folder);
         setStartup(next.startup); writeConfig(next); config=next; updateTrayTip();
+        refreshLibrary(); // the folder may have changed
         DestroyWindow(settingsWindow); settingsWindow=nullptr;
     } catch(winrt::hresult_error const& e) {
         if(changedKey) { UnregisterHotKey(mainWindow,Hotkey); registerKey(config.hotkey); }
@@ -1129,6 +1164,7 @@ void trayMenu() {
     if(state==State::Recording||state==State::Paused||state==State::Starting) AppendMenuW(menu,MF_STRING,Record,L"Stop and save");
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(recent),L"Recent captures");
+    AppendMenuW(menu,MF_STRING,Library,L"View recent captures…");
     AppendMenuW(menu,MF_STRING,Folder,L"Open captures folder");
     AppendMenuW(menu,MF_STRING|(state==State::Idle?0:MF_GRAYED),Settings,L"Settings…");
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
@@ -1155,6 +1191,7 @@ void handleCommand(HWND w,UINT id) {
     switch(id) {
     case New: newRecording(); break;
     case Folder: openFolder(); break;
+    case Library: showLibrary(); break;
     case Settings: settings(); break;
     case CheckUpdates: offerAvailableUpdate(); break;
     case Exit:
@@ -1254,6 +1291,13 @@ wchar_t glyphFor(UINT id,bool on) {
     case Copy: return 0xE8C8;                               // Copy
     case Reveal: return 0xE838;                             // FolderOpen
     case Drag: return 0xE72D;                               // Share
+    case LibPlay: return 0xE768;                            // Play
+    case LibCopy: return 0xE8C8;                            // Copy
+    case LibReveal: return 0xE838;                          // FolderOpen
+    case LibDelete: return 0xE74D;                          // Delete
+    case LibRefresh: return 0xE72C;                         // Refresh
+    case LibCheckAll: return 0xE73E;                        // CheckMark
+    case LibCheckNone: return 0xE894;                       // Clear
     }
     return 0;
 }
@@ -1265,13 +1309,14 @@ void drawButton(HWND w,DRAWITEMSTRUCT* d) {
     const bool disabled=(d->itemState&ODS_DISABLED)!=0, pressed=(d->itemState&ODS_SELECTED)!=0;
     const bool hot=GetPropW(d->hwndItem,L"GlimpseHot")!=nullptr && !disabled;
     const bool focus=(d->itemState&ODS_FOCUS)!=0 && !(d->itemState&ODS_NOFOCUSRECT);
-    const bool stop=id==Record, accent=id==Copy||id==Save, toggle=id==Mic||id==SystemAudio;
+    const bool stop=id==Record, accent=id==Copy||id==Save||id==LibPlay, danger=id==LibDelete, toggle=id==Mic||id==SystemAudio;
     const bool on=toggle&&(liveAudio&(id==Mic?AudioMic:AudioSystem));
     const bool iconOnly=id==Pause||id==Record||toggle||id==Dismiss||(id==Cancel&&w==toolbar);
     COLORREF fill=pressed?surfacePressed:hot?surfaceHot:surface; BYTE alpha=255;
     COLORREF ink=disabled?muted:fg;
     if(id==Dismiss&&!hot&&!pressed) alpha=0;
     if(stop) { fill=pressed?RecordPressed:hot?RecordHot:RecordRed; ink=White; if(disabled) alpha=110; }
+    else if(danger) { fill=pressed?RecordPressed:hot?RecordHot:RecordRed; ink=White; if(disabled) alpha=110; }
     else if(accent) { fill=pressed?AccentPressed:hot?AccentHot:Accent; ink=White; if(disabled) alpha=110; }
     else if(toggle&&on&&!disabled) { fill=dark?(hot?RGB(76,62,132):RGB(64,52,116)):(hot?RGB(222,214,255):RGB(234,229,255)); ink=dark?RGB(214,204,255):AccentPressed; }
     else if(id==Cancel&&w==toolbar&&hot) ink=RecordRed;
@@ -1404,6 +1449,323 @@ LRESULT CALLBACK panelProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     }
     return DefWindowProcW(w,msg,wp,lp);
 }
+// ---------- recent captures dashboard ----------
+int64_t unixNow() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+double videoSeconds(const fs::path& file) {
+    // System.Media.Duration, in 100 ns units, read by the shell's MP4 property handler.
+    static const PROPERTYKEY duration{{0x64440490,0x4C8B,0x11D1,{0x8B,0x70,0x08,0x00,0x36,0xB1,0x1A,0x03}},3};
+    winrt::com_ptr<IPropertyStore> store;
+    if(FAILED(SHGetPropertyStoreFromParsingName(file.c_str(),nullptr,GPS_DEFAULT,IID_PPV_ARGS(store.put())))) return -1;
+    PROPVARIANT value; PropVariantInit(&value); double seconds=-1;
+    if(SUCCEEDED(store->GetValue(duration,&value)) && value.vt==VT_UI8) seconds=double(value.uhVal.QuadPart)/1e7;
+    PropVariantClear(&value); return seconds;
+}
+std::wstring formatDate(int64_t seconds) {
+    ULONGLONG ticks=ULONGLONG(seconds)*10000000ull+116444736000000000ull; // to FILETIME (1601 epoch)
+    FILETIME ft{DWORD(ticks),DWORD(ticks>>32)}; SYSTEMTIME utc{}, local{};
+    if(!FileTimeToSystemTime(&ft,&utc) || !SystemTimeToTzSpecificLocalTime(nullptr,&utc,&local)) return L"";
+    wchar_t date[64]{}, time[64]{};
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT,DATE_SHORTDATE,&local,nullptr,date,64,nullptr);
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT,TIME_NOSECONDS,&local,nullptr,time,64);
+    return std::wstring(date)+L"   "+time;
+}
+void loadLibrary() {
+    // Keep checks, and reuse lengths of unchanged files: reading them opens each MP4.
+    auto previous=std::move(library); library.clear(); std::error_code ec;
+    for(fs::directory_iterator i(config.folder,ec),end; !ec && i!=end; i.increment(ec)) {
+        std::error_code e;
+        if(!i->is_regular_file(e) || _wcsicmp(i->path().extension().c_str(),L".mp4")!=0) continue;
+        LibraryEntry entry; entry.path=i->path(); entry.info.name=entry.path.filename().wstring();
+        entry.info.bytes=i->file_size(e); if(e) continue;
+        auto written=i->last_write_time(e); if(e) continue;
+        entry.info.modified=std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::clock_cast<std::chrono::system_clock>(written).time_since_epoch()).count();
+        auto old=std::find_if(previous.begin(),previous.end(),[&](auto& p) { return p.path==entry.path; });
+        bool same=old!=previous.end() && old->info.bytes==entry.info.bytes && old->info.modified==entry.info.modified;
+        entry.info.seconds=same?old->info.seconds:videoSeconds(entry.path);
+        entry.checked=old!=previous.end() && old->checked;
+        library.push_back(std::move(entry));
+    }
+}
+// Checked rows that are shown; if none are checked, the highlighted rows.
+std::vector<size_t> libraryTargets() {
+    std::vector<size_t> out;
+    for(size_t i:libraryShown) if(library[i].checked) out.push_back(i);
+    if(out.empty()) for(int row=-1;(row=ListView_GetNextItem(libraryList,row,LVNI_SELECTED))!=-1;)
+        if(size_t(row)<libraryShown.size()) out.push_back(libraryShown[row]);
+    return out;
+}
+std::vector<fs::path> libraryPaths(const std::vector<size_t>& indices) {
+    std::vector<fs::path> out; for(size_t i:indices) out.push_back(library[i].path); return out;
+}
+void updateLibraryStatus() {
+    uint64_t shownBytes=0, checkedBytes=0; size_t checked=0;
+    for(size_t i:libraryShown) {
+        shownBytes+=library[i].info.bytes;
+        if(library[i].checked) { ++checked; checkedBytes+=library[i].info.bytes; }
+    }
+    std::wstring s;
+    if(library.empty()) s=L"No captures in "+config.folder.wstring()+L" yet.";
+    else {
+        s=std::to_wstring(libraryShown.size())+L" of "+std::to_wstring(library.size())+L" shown  ·  "+formatSize(shownBytes);
+        if(checked) s+=L"  ·  "+std::to_wstring(checked)+L" checked ("+formatSize(checkedBytes)+L")";
+    }
+    SetDlgItemTextW(libraryWindow,LibStatus,s.c_str());
+    size_t targets=libraryTargets().size();
+    for(UINT id:{LibPlay,LibCopy,LibReveal,LibDelete}) EnableWindow(GetDlgItem(libraryWindow,id),targets>0);
+    auto label=targets>1?L"Delete "+std::to_wstring(targets):std::wstring(L"Delete");
+    HWND del=GetDlgItem(libraryWindow,LibDelete);
+    if(windowText(del)!=label) SetWindowTextW(del,label.c_str());
+}
+CaptureFilter libraryFilter() {
+    auto pick=[](UINT id) { return std::max(0,int(SendDlgItemMessageW(libraryWindow,id,CB_GETCURSEL,0,0))); };
+    CaptureFilter f; f.text=windowText(GetDlgItem(libraryWindow,LibSearch));
+    f.age=AgeFilter(pick(LibAge)); f.size=SizeFilter(pick(LibSize)); f.length=LengthFilter(pick(LibLength));
+    return f;
+}
+void setSortArrows() {
+    HWND header=ListView_GetHeader(libraryList);
+    for(int c=0;c<4;++c) {
+        HDITEMW item{}; item.mask=HDI_FORMAT; Header_GetItem(header,c,&item);
+        item.fmt&=~(HDF_SORTUP|HDF_SORTDOWN);
+        if(c==int(librarySort)) item.fmt|=libraryDescending?HDF_SORTDOWN:HDF_SORTUP;
+        Header_SetItem(header,c,&item);
+    }
+}
+void fillLibrary() {
+    std::vector<CaptureInfo> infos; infos.reserve(library.size());
+    for(auto& e:library) infos.push_back(e.info);
+    libraryShown=filterAndSort(infos,libraryFilter(),unixNow(),librarySort,libraryDescending);
+    libraryFilling=true; SendMessageW(libraryList,WM_SETREDRAW,FALSE,0);
+    ListView_DeleteAllItems(libraryList);
+    for(int row=0;row<int(libraryShown.size());++row) {
+        auto& e=library[libraryShown[row]];
+        LVITEMW item{}; item.mask=LVIF_TEXT; item.iItem=row; item.pszText=e.info.name.data();
+        ListView_InsertItem(libraryList,&item);
+        auto date=formatDate(e.info.modified), length=formatLength(e.info.seconds), size=formatSize(e.info.bytes);
+        ListView_SetItemText(libraryList,row,1,date.data());
+        ListView_SetItemText(libraryList,row,2,length.data());
+        ListView_SetItemText(libraryList,row,3,size.data());
+        ListView_SetCheckState(libraryList,row,e.checked);
+    }
+    SendMessageW(libraryList,WM_SETREDRAW,TRUE,0); InvalidateRect(libraryList,nullptr,TRUE);
+    libraryFilling=false; setSortArrows(); updateLibraryStatus();
+}
+void checkShown(bool on) {
+    if(on) for(size_t i:libraryShown) library[i].checked=true;
+    else for(auto& e:library) e.checked=false; // clearing also clears rows hidden by the filters
+    libraryFilling=true;
+    ListView_SetItemState(libraryList,-1,INDEXTOSTATEIMAGEMASK(on?2:1),LVIS_STATEIMAGEMASK);
+    libraryFilling=false; updateLibraryStatus();
+}
+void playCapture() {
+    int row=ListView_GetNextItem(libraryList,-1,LVNI_FOCUSED|LVNI_SELECTED);
+    if(row<0) row=ListView_GetNextItem(libraryList,-1,LVNI_SELECTED);
+    size_t index;
+    if(row>=0 && size_t(row)<libraryShown.size()) index=libraryShown[row];
+    else { auto t=libraryTargets(); if(t.empty()) return; index=t.front(); }
+    if(reinterpret_cast<INT_PTR>(ShellExecuteW(libraryWindow,L"open",library[index].path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
+        error(L"This capture could not be opened. Check that an app is set to play MP4 files.",libraryWindow);
+}
+void deleteCaptures() {
+    auto targets=libraryTargets(); if(targets.empty()) return;
+    uint64_t bytes=0; for(size_t i:targets) bytes+=library[i].info.bytes;
+    std::wstring question=targets.size()==1
+        ?L"Move \""+library[targets.front()].info.name+L"\" ("+formatSize(bytes)+L") to the Recycle Bin?"
+        :L"Move "+std::to_wstring(targets.size())+L" captures ("+formatSize(bytes)+L") to the Recycle Bin?";
+    if(MessageBoxW(libraryWindow,question.c_str(),L"Delete captures",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) return;
+    winrt::com_ptr<IFileOperation> operation;
+    winrt::check_hresult(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_ALL,IID_PPV_ARGS(operation.put())));
+    operation->SetOwnerWindow(libraryWindow);
+    // Recycle, never destroy silently: Windows asks first if a file can't go to the Recycle Bin.
+    operation->SetOperationFlags(FOF_ALLOWUNDO|FOF_NOCONFIRMATION|FOF_WANTNUKEWARNING|FOFX_RECYCLEONDELETE);
+    bool queued=false;
+    for(size_t i:targets) for(auto& file:{library[i].path,fs::path(library[i].path.wstring()+L".metrics.txt")}) {
+        std::error_code ec; if(!fs::exists(file,ec)) continue;
+        winrt::com_ptr<IShellItem> item;
+        if(SUCCEEDED(SHCreateItemFromParsingName(file.c_str(),nullptr,IID_PPV_ARGS(item.put()))) && SUCCEEDED(operation->DeleteItem(item.get(),nullptr))) queued=true;
+    }
+    if(queued) operation->PerformOperations(); // Windows shows its own message if a file is open elsewhere
+    std::error_code ec;
+    if(!latestFile.empty() && !fs::exists(latestFile,ec)) {
+        KillTimer(mainWindow,RetryCopy); clipboardPending=false; clipboardCopied=false; latestFile.clear();
+        if(shareWindow) { DestroyWindow(shareWindow); shareWindow=nullptr; }
+    }
+    loadLibrary(); fillLibrary();
+}
+// Layout in DIPs; the list and search box stretch with the window.
+constexpr int LibraryWidth=900, LibraryHeight=580, LibraryMinWidth=760, LibraryMinHeight=420;
+void layoutLibrary(HWND w) {
+    if(!libraryList) return;
+    RECT r; GetClientRect(w,&r); const int W=r.right, H=r.bottom;
+    auto s=[&](int n) { return scale(w,n); };
+    auto place=[&](UINT id,int x,int y,int cx,int cy) { SetWindowPos(GetDlgItem(w,id),nullptr,x,y,cx,cy,SWP_NOZORDER|SWP_NOACTIVATE); };
+    const int combos=s(172)+s(150)+s(158)+3*s(8);
+    place(LibSearch,s(16),s(16),std::max(s(120),W-s(32)-combos),s(30));
+    int x=std::max(s(144),W-s(16)-combos+s(8));
+    place(LibAge,x,s(16),s(172),s(300)); x+=s(180);
+    place(LibSize,x,s(16),s(150),s(300)); x+=s(158);
+    place(LibLength,x,s(16),s(158),s(300));
+    const int listTop=s(58), listHeight=std::max(s(80),H-listTop-s(104));
+    place(LibList,s(16),listTop,W-s(32),listHeight);
+    RECT lr; GetClientRect(libraryList,&lr);
+    int others=0; for(int c=1;c<4;++c) others+=ListView_GetColumnWidth(libraryList,c);
+    ListView_SetColumnWidth(libraryList,0,std::max(s(160),int(lr.right)-others));
+    int y=H-s(92);
+    place(LibCheckAll,s(16),y,s(150),s(30)); place(LibCheckNone,s(174),y,s(126),s(30));
+    place(LibStatus,s(316),y+s(5),std::max(s(40),W-s(332)),s(22));
+    y=H-s(50);
+    place(LibPlay,s(16),y,s(100),s(34)); place(LibCopy,s(124),y,s(100),s(34)); place(LibReveal,s(232),y,s(150),s(34));
+    place(LibRefresh,W-s(16)-s(128)-s(8)-s(112),y,s(112),s(34)); place(LibDelete,W-s(16)-s(128),y,s(128),s(34));
+}
+void refreshLibrary() { if(libraryWindow) { loadLibrary(); fillLibrary(); } }
+void showLibrary() {
+    if(libraryWindow) {
+        if(IsIconic(libraryWindow)) ShowWindow(libraryWindow,SW_RESTORE);
+        SetForegroundWindow(libraryWindow); refreshLibrary(); return;
+    }
+    constexpr DWORD style=WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN, exStyle=WS_EX_APPWINDOW;
+    POINT point{}; GetCursorPos(&point); auto monitor=MonitorFromPoint(point,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(monitor,&mi);
+    HWND w=CreateWindowExW(exStyle,L"GlimpseLibrary",L"Glimpse — Recent captures",style,
+        mi.rcWork.left,mi.rcWork.top,LibraryWidth,LibraryHeight,nullptr,nullptr,instance,nullptr);
+    if(!w) winrt::throw_last_error();
+    libraryWindow=w; themeWindow(w);
+    RECT r{0,0,scale(w,LibraryWidth),scale(w,LibraryHeight)};
+    AdjustWindowRectExForDpi(&r,style,FALSE,exStyle,GetDpiForWindow(w));
+    const int ww=std::min(int(r.right-r.left),int(mi.rcWork.right-mi.rcWork.left)), wh=std::min(int(r.bottom-r.top),int(mi.rcWork.bottom-mi.rcWork.top));
+    SetWindowPos(w,nullptr,(mi.rcWork.left+mi.rcWork.right-ww)/2,(mi.rcWork.top+mi.rcWork.bottom-wh)/2,ww,wh,SWP_NOZORDER|SWP_NOACTIVATE);
+
+    auto search=child(w,L"EDIT",L"",LibSearch,0,0,100,30,ES_AUTOHSCROLL|WS_TABSTOP); darkControl(search);
+    SendMessageW(search,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"Search by name"));
+    auto combo=[&](UINT id,std::initializer_list<const wchar_t*> items) {
+        auto c=child(w,L"COMBOBOX",L"",id,0,0,100,300,CBS_DROPDOWNLIST|WS_TABSTOP|WS_VSCROLL);
+        for(auto item:items) SendMessageW(c,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(item));
+        SendMessageW(c,CB_SETCURSEL,0,0); darkControl(c);
+    };
+    // Item order matches AgeFilter, SizeFilter and LengthFilter in library.hpp.
+    combo(LibAge,{L"Any time",L"Last 24 hours",L"Last 7 days",L"Last 30 days",L"Older than 7 days",L"Older than 30 days"});
+    combo(LibSize,{L"Any size",L"Under 10 MB",L"10–100 MB",L"Over 100 MB"});
+    combo(LibLength,{L"Any length",L"Under 10 seconds",L"Under 1 minute",L"1–5 minutes",L"Over 5 minutes"});
+
+    libraryList=child(w,WC_LISTVIEWW,L"",LibList,0,0,100,100,LVS_REPORT|LVS_SHOWSELALWAYS|WS_TABSTOP);
+    ListView_SetExtendedListViewStyle(libraryList,LVS_EX_CHECKBOXES|LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
+    if(dark) { SetWindowTheme(libraryList,L"DarkMode_Explorer",nullptr); SetWindowTheme(ListView_GetHeader(libraryList),L"DarkMode_ItemsView",nullptr); }
+    ListView_SetBkColor(libraryList,surface); ListView_SetTextBkColor(libraryList,surface); ListView_SetTextColor(libraryList,fg);
+    struct Column { const wchar_t* name; int width; int format; };
+    const Column columns[]{{L"Name",360,LVCFMT_LEFT},{L"Recorded",190,LVCFMT_LEFT},{L"Length",80,LVCFMT_RIGHT},{L"Size",100,LVCFMT_RIGHT}};
+    for(int c=0;c<4;++c) {
+        LVCOLUMNW col{}; col.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT; col.fmt=columns[c].format;
+        col.cx=scale(w,columns[c].width); col.pszText=const_cast<wchar_t*>(columns[c].name);
+        ListView_InsertColumn(libraryList,c,&col);
+    }
+    tip(button(w,L"Check all shown",LibCheckAll,0,0,150,30),L"Check every capture that matches the search and filters. Ctrl+A in the list does the same.");
+    button(w,L"Clear checks",LibCheckNone,0,0,126,30);
+    child(w,L"STATIC",L"",LibStatus,0,0,100,22,SS_NOPREFIX|SS_ENDELLIPSIS);
+    tip(button(w,L"Play",LibPlay,0,0,100),L"Play the highlighted capture in your video player. Double-click a row does the same.");
+    tip(button(w,L"Copy",LibCopy,0,0,100),L"Copy the checked captures (or the highlighted ones) to paste anywhere that accepts files. You can also drag rows out.");
+    button(w,L"Show in folder",LibReveal,0,0,150);
+    tip(button(w,L"Refresh",LibRefresh,0,0,112),L"Reload the captures folder (F5).");
+    tip(button(w,L"Delete",LibDelete,0,0,128),L"Move the checked captures (or the highlighted ones) to the Recycle Bin. Press Delete in the list for the same.");
+
+    loadLibrary(); layoutLibrary(w); fillLibrary();
+    ShowWindow(w,SW_SHOWNORMAL); SetForegroundWindow(w); SetFocus(libraryList);
+}
+LRESULT libraryNotify(NMHDR* header) {
+    if(header->idFrom!=LibList) return 0;
+    switch(header->code) {
+    case LVN_ITEMCHANGED: {
+        auto change=reinterpret_cast<NMLISTVIEW*>(header);
+        if(libraryFilling || !(change->uChanged&LVIF_STATE)) return 0;
+        if(change->iItem>=0 && size_t(change->iItem)<libraryShown.size() && ((change->uNewState^change->uOldState)&LVIS_STATEIMAGEMASK))
+            library[libraryShown[change->iItem]].checked=((change->uNewState&LVIS_STATEIMAGEMASK)>>12)==2;
+        updateLibraryStatus(); return 0;
+    }
+    case LVN_COLUMNCLICK: {
+        auto key=SortKey(reinterpret_cast<NMLISTVIEW*>(header)->iSubItem);
+        if(key==librarySort) libraryDescending=!libraryDescending;
+        else { librarySort=key; libraryDescending=key!=SortKey::Name; }
+        fillLibrary(); return 0;
+    }
+    case NM_DBLCLK: if(reinterpret_cast<NMITEMACTIVATE*>(header)->iItem>=0) playCapture(); return 0;
+    case LVN_BEGINDRAG: {
+        int row=reinterpret_cast<NMLISTVIEW*>(header)->iItem;
+        if(row<0 || size_t(row)>=libraryShown.size()) return 0;
+        auto targets=libraryTargets();
+        if(std::find(targets.begin(),targets.end(),libraryShown[row])==targets.end()) targets={libraryShown[row]};
+        dragFiles(libraryPaths(targets)); return 0;
+    }
+    case LVN_KEYDOWN: {
+        auto key=reinterpret_cast<NMLVKEYDOWN*>(header)->wVKey;
+        if(key==VK_DELETE) deleteCaptures();
+        else if(key==VK_F5) refreshLibrary();
+        else if(key=='A' && GetKeyState(VK_CONTROL)<0) checkShown(true);
+        return 0;
+    }
+    }
+    return 0;
+}
+LRESULT CALLBACK libraryProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    switch(msg) {
+    case WM_CREATE:
+        SetPropW(w,L"GlimpseDpi",reinterpret_cast<HANDLE>(UINT_PTR(GetDpiForWindow(w))));
+        renewFont(w,GetDpiForWindow(w)); return 0;
+    case WM_SIZE: layoutLibrary(w); return 0;
+    case WM_GETMINMAXINFO: {
+        RECT r{0,0,scale(w,LibraryMinWidth),scale(w,LibraryMinHeight)};
+        AdjustWindowRectExForDpi(&r,WS_OVERLAPPEDWINDOW,FALSE,WS_EX_APPWINDOW,GetDpiForWindow(w));
+        auto info=reinterpret_cast<MINMAXINFO*>(lp);
+        info->ptMinTrackSize={r.right-r.left,r.bottom-r.top}; return 0;
+    }
+    case WM_DPICHANGED: {
+        UINT oldDpi=UINT(reinterpret_cast<UINT_PTR>(GetPropW(w,L"GlimpseDpi"))); if(!oldDpi) oldDpi=96;
+        UINT newDpi=HIWORD(wp);
+        SetPropW(w,L"GlimpseDpi",reinterpret_cast<HANDLE>(UINT_PTR(newDpi)));
+        renewFont(w,newDpi);
+        if(libraryList) for(int c=1;c<4;++c) ListView_SetColumnWidth(libraryList,c,MulDiv(ListView_GetColumnWidth(libraryList,c),newDpi,oldDpi));
+        auto r=reinterpret_cast<RECT*>(lp);
+        SetWindowPos(w,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        layoutLibrary(w); InvalidateRect(w,nullptr,TRUE); return 0;
+    }
+    case WM_COMMAND: {
+        const UINT id=LOWORD(wp), code=HIWORD(wp);
+        if(id==LibSearch) { if(code==EN_CHANGE) fillLibrary(); return 0; }
+        if(id==LibAge||id==LibSize||id==LibLength) { if(code==CBN_SELCHANGE) fillLibrary(); return 0; }
+        switch(id) {
+        case IDOK: if(GetFocus()==libraryList) playCapture(); break; // Enter in the list
+        case IDCANCEL: DestroyWindow(w); break;
+        case LibPlay: playCapture(); break;
+        case LibCopy: {
+            auto files=libraryPaths(libraryTargets());
+            if(!files.empty() && !copyFiles(w,files)) error(L"The clipboard is busy. Try Copy again in a moment, or drag the rows out.",w);
+            break;
+        }
+        case LibReveal: { auto files=libraryPaths(libraryTargets()); if(!files.empty()) revealFiles(files); break; }
+        case LibDelete: deleteCaptures(); break;
+        case LibRefresh: refreshLibrary(); break;
+        case LibCheckAll: checkShown(true); break;
+        case LibCheckNone: checkShown(false); break;
+        }
+        return 0;
+    }
+    case WM_NOTIFY: return libraryNotify(reinterpret_cast<NMHDR*>(lp));
+    case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: {
+        HDC dc=reinterpret_cast<HDC>(wp); SetTextColor(dc,GetDlgCtrlID(reinterpret_cast<HWND>(lp))==int(LibStatus)?muted:fg);
+        SetBkColor(dc,bg); return reinterpret_cast<LRESULT>(background);
+    }
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: {
+        HDC dc=reinterpret_cast<HDC>(wp); SetTextColor(dc,fg); SetBkColor(dc,surface); return reinterpret_cast<LRESULT>(fieldBrush);
+    }
+    case WM_ERASEBKGND: { RECT r; GetClientRect(w,&r); FillRect(reinterpret_cast<HDC>(wp),&r,background); return 1; }
+    case WM_DRAWITEM: drawButton(w,reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
+    case WM_CLOSE: DestroyWindow(w); return 0;
+    case WM_DESTROY: libraryWindow=nullptr; libraryList=nullptr; library.clear(); libraryShown.clear(); return 0;
+    case WM_NCDESTROY: dropFonts(w); RemovePropW(w,L"GlimpseDpi"); break;
+    }
+    return DefWindowProcW(w,msg,wp,lp);
+}
 LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_NCHITTEST) return HTTRANSPARENT;
     if(msg==WM_ERASEBKGND) return 1;
@@ -1465,6 +1827,7 @@ LRESULT CALLBACK mainProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
             wchar_t detail[128]; swprintf_s(detail,L"%.1f MB  ·  %.1f s  ·  %s",double(result->bytes)/1048576.,result->seconds,sound);
             shareSummary=latestFile.filename().wstring()+L"\n"+detail;
             startClipboardCopy(); showShare();
+            refreshLibrary();
         }
         if(!result->error.empty()) {
             std::wstring message=result->error;
@@ -1546,6 +1909,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR,int) {
         cls.lpszClassName=L"GlimpseOverlay"; cls.lpfnWndProc=guardedProc<overlayProc>; RegisterClassExW(&cls);
         cls.lpszClassName=L"GlimpseFrame"; cls.lpfnWndProc=guardedProc<frameProc>; RegisterClassExW(&cls);
         cls.lpszClassName=L"GlimpsePanel"; cls.lpfnWndProc=guardedProc<panelProc>; cls.hbrBackground=background; RegisterClassExW(&cls);
+        cls.lpszClassName=L"GlimpseLibrary"; cls.lpfnWndProc=guardedProc<libraryProc>; RegisterClassExW(&cls);
         mainWindow=CreateWindowExW(WS_EX_TOOLWINDOW,L"GlimpseMain",L"Glimpse",WS_POPUP,0,0,0,0,nullptr,nullptr,h,nullptr);
         if(!mainWindow) winrt::throw_last_error();
         WTSRegisterSessionNotification(mainWindow,NOTIFY_FOR_THIS_SESSION);
@@ -1554,8 +1918,9 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR,int) {
         if(!registerKey(config.hotkey)) { settings(); error(L"The recording shortcut is already in use. Choose another in Settings.",settingsWindow); }
         MSG msg;
         while(GetMessageW(&msg,nullptr,0,0)>0) {
-            HWND panel=settingsWindow?settingsWindow:toolbar?toolbar:shareWindow;
-            if(msg.message==WM_KEYDOWN && panel && (msg.hwnd==panel||IsChild(panel,msg.hwnd))) {
+            HWND panel{};
+            for(HWND p:{settingsWindow,toolbar,shareWindow,libraryWindow}) if(p&&(msg.hwnd==p||IsChild(p,msg.hwnd))) { panel=p; break; }
+            if(msg.message==WM_KEYDOWN && panel) {
                 if(msg.wParam==VK_ESCAPE) { PostMessageW(panel,WM_CLOSE,0,0); continue; }
                 if(msg.wParam==VK_RETURN && panel==toolbar) { if(state==State::Ready) startRecording(); continue; }
             }

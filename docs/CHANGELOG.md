@@ -1,3 +1,11 @@
+# Glimpse 0.5.0
+
+- New **View recent captures…** tray item opens a resizable dashboard of all
+  captures: name search; age, size and length filters (e.g. "Older than 30
+  days", "Under 10 seconds"); column sorting; checkboxes with "Check all shown";
+  Play, Copy, drag out, Show in folder, and Delete to the Recycle Bin (with the
+  diagnostics sidecar). Keys: Enter plays, Delete deletes, Ctrl+A checks all
+  shown, F5 refreshes, Escape closes.
 # Glimpse 0.4.0
 
 - Records Stagehand's sound. Stagehand (the guitar app) takes the speakers for
