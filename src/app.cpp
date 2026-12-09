@@ -1,5 +1,6 @@
 #include "capture.hpp"
 #include "library.hpp"
+#include "preview.hpp"
 #include "version.h"
 #include "update_policy.hpp"
 #include <windowsx.h>
@@ -14,6 +15,9 @@
 #include <bcrypt.h>
 #include <winrt/base.h>
 #include <algorithm>
+#include <atomic>
+#include <thread>
+#include <tuple>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -37,8 +41,11 @@ constexpr UINT Mic=206, SystemAudio=207, Dismiss=208, MicVolume=210, SystemVolum
 constexpr UINT AudioMenuBase=400, ToastTimer=4, StartupUpdateTimer=5;
 constexpr UINT StartupUpdateDelayMs=15000; // Let Glimpse (and sign-in) settle before going online.
 // Recent captures dashboard controls.
-constexpr UINT LibPlay=500, LibCopy=501, LibReveal=502, LibDelete=503, LibRefresh=504, LibCheckAll=505, LibCheckNone=506;
-constexpr UINT LibSearch=510, LibAge=511, LibSize=512, LibLength=513, LibList=514, LibStatus=515;
+constexpr UINT LibCopy=501, LibReveal=502, LibDelete=503, LibCheckAll=505, LibCheckNone=506;
+constexpr UINT LibSearch=510, LibAge=511, LibSize=512, LibLength=513, LibList=514, LibVideo=516, LibSort=517;
+constexpr UINT LibPlayPause=520, LibSeek=521, LibMute=522, LibOpen=523, LibCopyOne=524, LibRevealOne=525, LibDeleteOne=526;
+constexpr UINT WM_LIBRARY_PROBED=WM_APP+31; // lParam: heap ProbeResult* the receiver deletes
+constexpr UINT WM_LIBRARY_SYNC=WM_APP+32;   // selection changed: update the preview
 constexpr UINT Save=300, Browse=301, RecentBase=1000;
 constexpr UINT Hotkey=1, RetryCopy=2, ClockTimer=3;
 enum class State { Idle, Selecting, Ready, Starting, Recording, Paused, Saving };
@@ -60,7 +67,7 @@ NOTIFYICONDATAW tray{sizeof(tray)};
 fs::path latestFile, configPath;
 std::vector<fs::path> recentFiles;
 HWND libraryWindow{}, libraryList{};
-struct LibraryEntry { fs::path path; CaptureInfo info; bool checked{}; };
+struct LibraryEntry { fs::path path; CaptureInfo info; bool checked{}, probed{}; std::shared_ptr<gp::Bitmap> thumb; };
 std::vector<LibraryEntry> library;   // every capture in the folder
 std::vector<size_t> libraryShown;    // indices into `library`, one per list row, in row order
 SortKey librarySort=SortKey::Date;
@@ -1291,13 +1298,6 @@ wchar_t glyphFor(UINT id,bool on) {
     case Copy: return 0xE8C8;                               // Copy
     case Reveal: return 0xE838;                             // FolderOpen
     case Drag: return 0xE72D;                               // Share
-    case LibPlay: return 0xE768;                            // Play
-    case LibCopy: return 0xE8C8;                            // Copy
-    case LibReveal: return 0xE838;                          // FolderOpen
-    case LibDelete: return 0xE74D;                          // Delete
-    case LibRefresh: return 0xE72C;                         // Refresh
-    case LibCheckAll: return 0xE73E;                        // CheckMark
-    case LibCheckNone: return 0xE894;                       // Clear
     }
     return 0;
 }
@@ -1309,14 +1309,13 @@ void drawButton(HWND w,DRAWITEMSTRUCT* d) {
     const bool disabled=(d->itemState&ODS_DISABLED)!=0, pressed=(d->itemState&ODS_SELECTED)!=0;
     const bool hot=GetPropW(d->hwndItem,L"GlimpseHot")!=nullptr && !disabled;
     const bool focus=(d->itemState&ODS_FOCUS)!=0 && !(d->itemState&ODS_NOFOCUSRECT);
-    const bool stop=id==Record, accent=id==Copy||id==Save||id==LibPlay, danger=id==LibDelete, toggle=id==Mic||id==SystemAudio;
+    const bool stop=id==Record, accent=id==Copy||id==Save, toggle=id==Mic||id==SystemAudio;
     const bool on=toggle&&(liveAudio&(id==Mic?AudioMic:AudioSystem));
     const bool iconOnly=id==Pause||id==Record||toggle||id==Dismiss||(id==Cancel&&w==toolbar);
     COLORREF fill=pressed?surfacePressed:hot?surfaceHot:surface; BYTE alpha=255;
     COLORREF ink=disabled?muted:fg;
     if(id==Dismiss&&!hot&&!pressed) alpha=0;
     if(stop) { fill=pressed?RecordPressed:hot?RecordHot:RecordRed; ink=White; if(disabled) alpha=110; }
-    else if(danger) { fill=pressed?RecordPressed:hot?RecordHot:RecordRed; ink=White; if(disabled) alpha=110; }
     else if(accent) { fill=pressed?AccentPressed:hot?AccentHot:Accent; ink=White; if(disabled) alpha=110; }
     else if(toggle&&on&&!disabled) { fill=dark?(hot?RGB(76,62,132):RGB(64,52,116)):(hot?RGB(222,214,255):RGB(234,229,255)); ink=dark?RGB(214,204,255):AccentPressed; }
     else if(id==Cancel&&w==toolbar&&hot) ink=RecordRed;
@@ -1471,8 +1470,66 @@ std::wstring formatDate(int64_t seconds) {
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT,TIME_NOSECONDS,&local,nullptr,time,64);
     return std::wstring(date)+L"   "+time;
 }
+// Shell thumbnail of a video's frame, or nullptr. Runs on the probe thread.
+HBITMAP videoThumbnail(const fs::path& file) {
+    winrt::com_ptr<IShellItemImageFactory> factory; HBITMAP bitmap{};
+    if(SUCCEEDED(SHCreateItemFromParsingName(file.c_str(),nullptr,IID_PPV_ARGS(factory.put()))))
+        if(FAILED(factory->GetImage({320,320},SIIGBF_THUMBNAILONLY,&bitmap))) bitmap=nullptr;
+    return bitmap;
+}
+// Lengths and thumbnails are read on a background thread, newest-shown first, so the
+// window opens at once. Results go to the main window, which outlives the dashboard.
+struct ProbeResult { fs::path path; uint64_t bytes; int64_t modified; double seconds; HBITMAP thumb; unsigned generation; };
+std::atomic<unsigned> probeGeneration{0};
+
+// Dashboard state.
+HWND libraryVideo{};
+HBRUSH libBgBrush{}, libCardBrush{}, libFieldBrush{};
+std::unique_ptr<PreviewPlayer> player;
+bool playerFailed{}, previewError{}, scrubbing{}, syncPending{};
+fs::path previewPath;
+std::wstring previewTime;
+int libraryHotRow=-1;
+AgeFilter filterAge=AgeFilter::Any; SizeFilter filterSize=SizeFilter::Any; LengthFilter filterLength=LengthFilter::Any;
+struct LibraryLayout { RECT title, subtitle, search, listCard, status, preview, video, name, meta, time; } libLayout{};
+constexpr UINT LibTick=1, LibRefill=2;
+constexpr int LibraryWidth=1200, LibraryHeight=740, LibraryMinWidth=1000, LibraryMinHeight=620, RowHeight=78;
+const wchar_t* const ageLabels[]{L"Any time",L"Last 24 hours",L"Last 7 days",L"Last 30 days",L"Older than 7 days",L"Older than 30 days"};
+const wchar_t* const sizeLabels[]{L"Any size",L"Under 10 MB",L"10–100 MB",L"Over 100 MB"};
+const wchar_t* const lengthLabels[]{L"Any length",L"Under 10 seconds",L"Under 1 minute",L"1–5 minutes",L"Over 5 minutes"};
+struct SortChoice { const wchar_t* label; SortKey key; bool descending; };
+const SortChoice sortChoices[]{{L"Newest first",SortKey::Date,true},{L"Oldest first",SortKey::Date,false},
+    {L"Largest first",SortKey::Size,true},{L"Smallest first",SortKey::Size,false},
+    {L"Longest first",SortKey::Length,true},{L"Shortest first",SortKey::Length,false},{L"Name A–Z",SortKey::Name,false}};
+
+COLORREF libraryBg() { return dark?RGB(28,28,33):RGB(243,243,247); }
+COLORREF cardColor() { return dark?RGB(39,39,46):RGB(255,255,255); }
+COLORREF fieldColor() { return dark?RGB(52,52,61):RGB(236,236,242); }
+COLORREF fieldHot() { return dark?RGB(62,62,73):RGB(226,226,236); }
+COLORREF selectColor() { return dark?RGB(58,50,104):RGB(236,232,255); }
+COLORREF accentInk() { return dark?RGB(196,184,255):AccentPressed; }
+constexpr COLORREF VideoBlack=RGB(12,12,14);
+
+void startProbe() {
+    unsigned generation=++probeGeneration;
+    std::vector<std::tuple<fs::path,uint64_t,int64_t>> work;
+    std::vector<bool> queued(library.size());
+    auto add=[&](size_t i) { if(!library[i].probed&&!queued[i]) { queued[i]=true; work.emplace_back(library[i].path,library[i].info.bytes,library[i].info.modified); } };
+    for(size_t i:libraryShown) add(i);
+    for(size_t i=0;i<library.size();++i) add(i);
+    if(work.empty()) return;
+    std::thread([work=std::move(work),generation,target=mainWindow] {
+        HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        for(auto& [path,bytes,modified]:work) {
+            if(probeGeneration!=generation) break;
+            auto r=new ProbeResult{path,bytes,modified,videoSeconds(path),videoThumbnail(path),generation};
+            if(!PostMessageW(target,WM_LIBRARY_PROBED,0,reinterpret_cast<LPARAM>(r))) { if(r->thumb) DeleteObject(r->thumb); delete r; }
+        }
+        if(SUCCEEDED(com)) CoUninitialize();
+    }).detach();
+}
 void loadLibrary() {
-    // Keep checks, and reuse lengths of unchanged files: reading them opens each MP4.
+    // Keep checks, lengths and thumbnails of files that haven't changed.
     auto previous=std::move(library); library.clear(); std::error_code ec;
     for(fs::directory_iterator i(config.folder,ec),end; !ec && i!=end; i.increment(ec)) {
         std::error_code e;
@@ -1483,9 +1540,12 @@ void loadLibrary() {
         entry.info.modified=std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::clock_cast<std::chrono::system_clock>(written).time_since_epoch()).count();
         auto old=std::find_if(previous.begin(),previous.end(),[&](auto& p) { return p.path==entry.path; });
-        bool same=old!=previous.end() && old->info.bytes==entry.info.bytes && old->info.modified==entry.info.modified;
-        entry.info.seconds=same?old->info.seconds:videoSeconds(entry.path);
-        entry.checked=old!=previous.end() && old->checked;
+        if(old!=previous.end()) {
+            entry.checked=old->checked;
+            if(old->info.bytes==entry.info.bytes && old->info.modified==entry.info.modified) {
+                entry.info.seconds=old->info.seconds; entry.probed=old->probed; entry.thumb=old->thumb;
+            }
+        }
         library.push_back(std::move(entry));
     }
 }
@@ -1500,82 +1560,148 @@ std::vector<size_t> libraryTargets() {
 std::vector<fs::path> libraryPaths(const std::vector<size_t>& indices) {
     std::vector<fs::path> out; for(size_t i:indices) out.push_back(library[i].path); return out;
 }
+const LibraryEntry* previewEntry() {
+    for(auto& e:library) if(e.path==previewPath) return &e;
+    return nullptr;
+}
+bool filtersActive() {
+    return filterAge!=AgeFilter::Any||filterSize!=SizeFilter::Any||filterLength!=LengthFilter::Any||GetWindowTextLengthW(GetDlgItem(libraryWindow,LibSearch))>0;
+}
 void updateLibraryStatus() {
+    size_t targets=libraryTargets().size();
+    for(UINT id:{LibCopy,LibReveal,LibDelete}) EnableWindow(GetDlgItem(libraryWindow,id),targets>0);
+    auto label=targets>1?L"Delete "+std::to_wstring(targets):std::wstring(L"Delete");
+    HWND del=GetDlgItem(libraryWindow,LibDelete);
+    if(windowText(del)!=label) SetWindowTextW(del,label.c_str());
+    InvalidateRect(libraryWindow,&libLayout.status,FALSE); InvalidateRect(libraryWindow,&libLayout.subtitle,FALSE);
+}
+std::wstring statusLine() {
     uint64_t shownBytes=0, checkedBytes=0; size_t checked=0;
     for(size_t i:libraryShown) {
         shownBytes+=library[i].info.bytes;
         if(library[i].checked) { ++checked; checkedBytes+=library[i].info.bytes; }
     }
-    std::wstring s;
-    if(library.empty()) s=L"No captures in "+config.folder.wstring()+L" yet.";
-    else {
-        s=std::to_wstring(libraryShown.size())+L" of "+std::to_wstring(library.size())+L" shown  ·  "+formatSize(shownBytes);
-        if(checked) s+=L"  ·  "+std::to_wstring(checked)+L" checked ("+formatSize(checkedBytes)+L")";
-    }
-    SetDlgItemTextW(libraryWindow,LibStatus,s.c_str());
-    size_t targets=libraryTargets().size();
-    for(UINT id:{LibPlay,LibCopy,LibReveal,LibDelete}) EnableWindow(GetDlgItem(libraryWindow,id),targets>0);
-    auto label=targets>1?L"Delete "+std::to_wstring(targets):std::wstring(L"Delete");
-    HWND del=GetDlgItem(libraryWindow,LibDelete);
-    if(windowText(del)!=label) SetWindowTextW(del,label.c_str());
-}
-CaptureFilter libraryFilter() {
-    auto pick=[](UINT id) { return std::max(0,int(SendDlgItemMessageW(libraryWindow,id,CB_GETCURSEL,0,0))); };
-    CaptureFilter f; f.text=windowText(GetDlgItem(libraryWindow,LibSearch));
-    f.age=AgeFilter(pick(LibAge)); f.size=SizeFilter(pick(LibSize)); f.length=LengthFilter(pick(LibLength));
-    return f;
-}
-void setSortArrows() {
-    HWND header=ListView_GetHeader(libraryList);
-    for(int c=0;c<4;++c) {
-        HDITEMW item{}; item.mask=HDI_FORMAT; Header_GetItem(header,c,&item);
-        item.fmt&=~(HDF_SORTUP|HDF_SORTDOWN);
-        if(c==int(librarySort)) item.fmt|=libraryDescending?HDF_SORTDOWN:HDF_SORTUP;
-        Header_SetItem(header,c,&item);
-    }
+    if(checked) return std::to_wstring(checked)+L" checked  ·  "+formatSize(checkedBytes);
+    if(filtersActive()) return L"Showing "+std::to_wstring(libraryShown.size())+L" of "+std::to_wstring(library.size())+L"  ·  "+formatSize(shownBytes);
+    return L"Check captures to act on several at once";
 }
 void fillLibrary() {
     std::vector<CaptureInfo> infos; infos.reserve(library.size());
     for(auto& e:library) infos.push_back(e.info);
-    libraryShown=filterAndSort(infos,libraryFilter(),unixNow(),librarySort,libraryDescending);
-    libraryFilling=true; SendMessageW(libraryList,WM_SETREDRAW,FALSE,0);
+    CaptureFilter f; f.text=windowText(GetDlgItem(libraryWindow,LibSearch));
+    f.age=filterAge; f.size=filterSize; f.length=filterLength;
+    libraryShown=filterAndSort(infos,f,unixNow(),librarySort,libraryDescending);
+    libraryFilling=true; libraryHotRow=-1; SendMessageW(libraryList,WM_SETREDRAW,FALSE,0);
     ListView_DeleteAllItems(libraryList);
+    int previewRow=-1;
     for(int row=0;row<int(libraryShown.size());++row) {
         auto& e=library[libraryShown[row]];
-        LVITEMW item{}; item.mask=LVIF_TEXT; item.iItem=row; item.pszText=e.info.name.data();
+        LVITEMW item{}; item.mask=LVIF_TEXT; item.iItem=row; item.pszText=e.info.name.data(); // shown by custom draw
         ListView_InsertItem(libraryList,&item);
-        auto date=formatDate(e.info.modified), length=formatLength(e.info.seconds), size=formatSize(e.info.bytes);
-        ListView_SetItemText(libraryList,row,1,date.data());
-        ListView_SetItemText(libraryList,row,2,length.data());
-        ListView_SetItemText(libraryList,row,3,size.data());
-        ListView_SetCheckState(libraryList,row,e.checked);
+        if(e.path==previewPath) previewRow=row;
+    }
+    if(previewRow>=0) {
+        ListView_SetItemState(libraryList,previewRow,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+        ListView_EnsureVisible(libraryList,previewRow,FALSE);
     }
     SendMessageW(libraryList,WM_SETREDRAW,TRUE,0); InvalidateRect(libraryList,nullptr,TRUE);
-    libraryFilling=false; setSortArrows(); updateLibraryStatus();
+    libraryFilling=false; updateLibraryStatus();
+}
+void setChip(UINT id,const wchar_t* text) {
+    HWND chip=GetDlgItem(libraryWindow,id); SetWindowTextW(chip,text); InvalidateRect(chip,nullptr,FALSE);
+}
+void chipMenu(UINT id) {
+    HMENU menu=CreatePopupMenu(); int count=0;
+    auto add=[&](const wchar_t* text,bool on) { ++count; AppendMenuW(menu,MF_STRING|(on?MF_CHECKED:0),count,text); };
+    if(id==LibAge) for(int i=0;i<6;++i) add(ageLabels[i],int(filterAge)==i);
+    if(id==LibSize) for(int i=0;i<4;++i) add(sizeLabels[i],int(filterSize)==i);
+    if(id==LibLength) for(int i=0;i<5;++i) add(lengthLabels[i],int(filterLength)==i);
+    if(id==LibSort) for(auto& c:sortChoices) add(c.label,c.key==librarySort&&c.descending==libraryDescending);
+    RECT r; GetWindowRect(GetDlgItem(libraryWindow,id),&r);
+    int pick=int(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_LEFTALIGN|TPM_TOPALIGN,r.left,r.bottom+scale(libraryWindow,4),0,libraryWindow,nullptr));
+    DestroyMenu(menu);
+    if(pick<=0) return;
+    const int i=pick-1;
+    if(id==LibAge) { filterAge=AgeFilter(i); setChip(id,ageLabels[i]); }
+    if(id==LibSize) { filterSize=SizeFilter(i); setChip(id,sizeLabels[i]); }
+    if(id==LibLength) { filterLength=LengthFilter(i); setChip(id,lengthLabels[i]); }
+    if(id==LibSort) { librarySort=sortChoices[i].key; libraryDescending=sortChoices[i].descending; setChip(id,sortChoices[i].label); }
+    fillLibrary();
+}
+void redrawEntry(const fs::path& path) {
+    for(int row=0;row<int(libraryShown.size());++row)
+        if(library[libraryShown[row]].path==path) { ListView_RedrawItems(libraryList,row,row); return; }
+}
+void toggleChecks(const std::vector<int>& rows) {
+    for(int row:rows) if(row>=0&&size_t(row)<libraryShown.size()) {
+        auto& e=library[libraryShown[row]]; e.checked=!e.checked; ListView_RedrawItems(libraryList,row,row);
+    }
+    updateLibraryStatus();
 }
 void checkShown(bool on) {
     if(on) for(size_t i:libraryShown) library[i].checked=true;
     else for(auto& e:library) e.checked=false; // clearing also clears rows hidden by the filters
-    libraryFilling=true;
-    ListView_SetItemState(libraryList,-1,INDEXTOSTATEIMAGEMASK(on?2:1),LVIS_STATEIMAGEMASK);
-    libraryFilling=false; updateLibraryStatus();
+    InvalidateRect(libraryList,nullptr,FALSE); updateLibraryStatus();
 }
-void playCapture() {
+
+// ---------- dashboard: preview ----------
+void showControl(UINT id,bool show) { if(HWND c=GetDlgItem(libraryWindow,id)) ShowWindow(c,show?SW_SHOWNA:SW_HIDE); }
+void updatePreviewControls() {
+    const bool has=!previewPath.empty(), video=has&&player&&!previewError;
+    ShowWindow(libraryVideo,video?SW_SHOWNA:SW_HIDE);
+    for(UINT id:{LibPlayPause,LibSeek,LibMute}) showControl(id,video);
+    for(UINT id:{LibOpen,LibCopyOne,LibRevealOne,LibDeleteOne}) showControl(id,has);
+    EnableWindow(GetDlgItem(libraryWindow,LibSeek),video&&player->loaded());
+    for(UINT id:{LibPlayPause,LibMute}) InvalidateRect(GetDlgItem(libraryWindow,id),nullptr,FALSE);
+    InvalidateRect(libraryWindow,&libLayout.preview,FALSE);
+}
+void openPreview(const fs::path& path) {
+    if(path==previewPath) return;
+    previewPath=path; previewError=false; previewTime.clear();
+    if(!player && !playerFailed) {
+        try { player=std::make_unique<PreviewPlayer>(libraryVideo,libraryWindow); } catch(...) { playerFailed=true; }
+    }
+    if(player) { try { player->open(path); } catch(...) { previewError=true; } }
+    SendDlgItemMessageW(libraryWindow,LibSeek,TBM_SETPOS,TRUE,0);
+    updatePreviewControls();
+}
+void closePreview() {
+    previewPath.clear(); previewError=false; previewTime.clear();
+    if(player) player->close();
+    updatePreviewControls();
+}
+void syncPreview() {
+    syncPending=false;
     int row=ListView_GetNextItem(libraryList,-1,LVNI_FOCUSED|LVNI_SELECTED);
     if(row<0) row=ListView_GetNextItem(libraryList,-1,LVNI_SELECTED);
-    size_t index;
-    if(row>=0 && size_t(row)<libraryShown.size()) index=libraryShown[row];
-    else { auto t=libraryTargets(); if(t.empty()) return; index=t.front(); }
-    if(reinterpret_cast<INT_PTR>(ShellExecuteW(libraryWindow,L"open",library[index].path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
+    if(row>=0 && size_t(row)<libraryShown.size()) openPreview(library[libraryShown[row]].path);
+}
+void tickPreview() {
+    if(!player || previewPath.empty() || previewError) return;
+    player->render();
+    const double duration=player->duration(), position=player->position();
+    HWND seek=GetDlgItem(libraryWindow,LibSeek);
+    if(!scrubbing && duration>0) {
+        LRESULT pos=LRESULT(std::lround(position/duration*1000));
+        if(SendMessageW(seek,TBM_GETPOS,0,0)!=pos) SendMessageW(seek,TBM_SETPOS,TRUE,pos);
+    }
+    auto text=duration>0?formatLength(position)+L" / "+formatLength(duration):std::wstring();
+    if(text!=previewTime) { previewTime=text; InvalidateRect(libraryWindow,&libLayout.time,FALSE); }
+}
+void openExternally(const fs::path& path) {
+    if(player&&player->playing()) player->toggle();
+    if(reinterpret_cast<INT_PTR>(ShellExecuteW(libraryWindow,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
         error(L"This capture could not be opened. Check that an app is set to play MP4 files.",libraryWindow);
 }
-void deleteCaptures() {
-    auto targets=libraryTargets(); if(targets.empty()) return;
+void deleteCaptures(std::vector<size_t> targets) {
+    if(targets.empty()) return;
     uint64_t bytes=0; for(size_t i:targets) bytes+=library[i].info.bytes;
     std::wstring question=targets.size()==1
         ?L"Move \""+library[targets.front()].info.name+L"\" ("+formatSize(bytes)+L") to the Recycle Bin?"
         :L"Move "+std::to_wstring(targets.size())+L" captures ("+formatSize(bytes)+L") to the Recycle Bin?";
     if(MessageBoxW(libraryWindow,question.c_str(),L"Delete captures",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) return;
+    // The preview keeps its file open; let go of it first.
+    for(size_t i:targets) if(library[i].path==previewPath) { closePreview(); break; }
     winrt::com_ptr<IFileOperation> operation;
     winrt::check_hresult(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_ALL,IID_PPV_ARGS(operation.put())));
     operation->SetOwnerWindow(libraryWindow);
@@ -1593,34 +1719,242 @@ void deleteCaptures() {
         KillTimer(mainWindow,RetryCopy); clipboardPending=false; clipboardCopied=false; latestFile.clear();
         if(shareWindow) { DestroyWindow(shareWindow); shareWindow=nullptr; }
     }
-    loadLibrary(); fillLibrary();
+    loadLibrary(); fillLibrary(); startProbe();
 }
-// Layout in DIPs; the list and search box stretch with the window.
-constexpr int LibraryWidth=900, LibraryHeight=580, LibraryMinWidth=760, LibraryMinHeight=420;
+
+// ---------- dashboard: painting ----------
+void fillRect(HDC dc,const RECT& r,COLORREF c) { HBRUSH b=CreateSolidBrush(c); FillRect(dc,&r,b); DeleteObject(b); }
+gp::RectF rectF(const RECT& r) { return gp::RectF(float(r.left),float(r.top),float(r.right-r.left),float(r.bottom-r.top)); }
+void drawTick(gp::Graphics& g,float cx,float cy,float r,float width) {
+    gp::Pen tick(color(White),width); tick.SetStartCap(gp::LineCapRound); tick.SetEndCap(gp::LineCapRound); tick.SetLineJoin(gp::LineJoinRound);
+    gp::PointF points[]{{cx-r*.45f,cy+r*.02f},{cx-r*.1f,cy+r*.36f},{cx+r*.48f,cy-r*.3f}};
+    g.DrawLines(&tick,points,3);
+}
+void drawCover(gp::Graphics& g,gp::Bitmap& b,gp::RectF t) { // fill t, cropping the image's overflow
+    float iw=float(b.GetWidth()), ih=float(b.GetHeight()); if(iw<1||ih<1) return;
+    float s=std::max(t.Width/iw,t.Height/ih), sw=t.Width/s, sh=t.Height/s;
+    g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
+    g.DrawImage(&b,t,(iw-sw)/2,(ih-sh)/2,sw,sh,gp::UnitPixel);
+}
+void paintLibrary(HWND w,HDC dc,const RECT& client) {
+    fillRect(dc,client,libraryBg());
+    auto s=[&](int n) { return scale(w,n); };
+    const auto* entry=previewEntry();
+    {
+        gp::Graphics g(dc); smooth(g);
+        for(auto& card:{libLayout.listCard,libLayout.preview}) {
+            fillRound(g,cardColor(),255,rectF(card),scalef(w,14.f));
+            if(!dark) strokeRound(g,outline,255,gp::RectF(card.left+.5f,card.top+.5f,card.right-card.left-1.f,card.bottom-card.top-1.f),scalef(w,14.f),1.f);
+        }
+        auto search=rectF(libLayout.search);
+        fillRound(g,fieldColor(),255,search,search.Height/2);
+        if(GetFocus()==GetDlgItem(w,LibSearch)) strokeRound(g,Accent,255,search,search.Height/2,scalef(w,1.5f));
+        // The video window covers the video area while a preview plays; this shows around and instead of it.
+        fillRound(g,entry&&!previewError&&player?VideoBlack:fieldColor(),255,rectF(libLayout.video),scalef(w,10.f));
+    }
+    drawText(dc,propFont(w,L"GlimpseTitle"),fg,L"Captures",libLayout.title,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    uint64_t total=0; for(auto& e:library) total+=e.info.bytes;
+    auto subtitle=library.empty()?L"Nothing recorded yet":std::to_wstring(library.size())+(library.size()==1?L" capture  ·  ":L" captures  ·  ")+formatSize(total)+L"  ·  "+config.folder.wstring();
+    drawText(dc,panelFont(w),muted,subtitle,libLayout.subtitle,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_PATH_ELLIPSIS);
+    RECT glyph=libLayout.search; glyph.left+=s(14); glyph.right=glyph.left+s(20);
+    drawText(dc,propFont(w,L"GlimpseIcons"),muted,L"\xE721",glyph,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    drawText(dc,panelFont(w),muted,statusLine(),libLayout.status,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    const RECT& v=libLayout.video;
+    if(!entry) {
+        RECT hero=v; hero.bottom=(v.top+v.bottom)/2+s(4);
+        drawText(dc,propFont(w,L"GlimpseHero"),muted,L"\xE714",hero,DT_CENTER|DT_BOTTOM|DT_SINGLELINE);
+        RECT line{v.left,hero.bottom+s(12),v.right,hero.bottom+s(36)};
+        drawText(dc,propFont(w,L"GlimpseHeading"),fg,L"Select a capture to preview it",line,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        line.top=line.bottom; line.bottom+=s(24);
+        drawText(dc,panelFont(w),muted,L"Double-click opens it in your video player",line,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        return;
+    }
+    if(previewError||!player) {
+        drawText(dc,panelFont(w),RGB(190,190,200),playerFailed?L"Preview isn't available on this PC. Use Open in player.":L"This capture can't be previewed. Use Open in player.",v,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    }
+    drawText(dc,propFont(w,L"GlimpseHeading"),fg,entry->info.name,libLayout.name,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    std::wstring meta=formatDate(entry->info.modified)+L"  ·  "+formatSize(entry->info.bytes);
+    if(entry->info.seconds>=0) meta+=L"  ·  "+formatLength(entry->info.seconds);
+    drawText(dc,panelFont(w),muted,meta,libLayout.meta,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    if(!previewError&&player) drawText(dc,propFont(w,L"GlimpseSmall"),muted,previewTime,libLayout.time,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+}
+LRESULT drawLibraryRow(NMLVCUSTOMDRAW* cd) {
+    if(cd->nmcd.dwDrawStage==CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if(cd->nmcd.dwDrawStage!=CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+    const int row=int(cd->nmcd.dwItemSpec);
+    if(row<0||size_t(row)>=libraryShown.size()) return CDRF_DODEFAULT;
+    const auto& e=library[libraryShown[row]];
+    HWND w=libraryWindow; HDC dc=cd->nmcd.hdc;
+    auto s=[&](int n) { return scale(w,n); };
+    RECT rc{}; ListView_GetItemRect(libraryList,row,&rc,LVIR_BOUNDS);
+    RECT client; GetClientRect(libraryList,&client); rc.right=client.right;
+    fillRect(dc,rc,cardColor());
+    const bool selected=ListView_GetItemState(libraryList,row,LVIS_SELECTED)!=0, hot=row==libraryHotRow;
+    const float cy=(rc.top+rc.bottom)/2.f;
+    const gp::RectF thumb(float(rc.left+s(44)),cy-scalef(w,29.f),scalef(w,103.f),scalef(w,58.f));
+    std::wstring badge=e.info.seconds>=0?formatLength(e.info.seconds):L"";
+    HFONT smallFont=propFont(w,L"GlimpseSmall");
+    SIZE badgeSize=badge.empty()?SIZE{}:textSize(dc,smallFont,badge);
+    RECT badgeRect{int(thumb.GetRight())-s(6)-badgeSize.cx-s(10),int(thumb.GetBottom())-s(6)-s(18),int(thumb.GetRight())-s(6),int(thumb.GetBottom())-s(6)};
+    {
+        gp::Graphics g(dc); smooth(g);
+        gp::RectF band(float(rc.left+s(2)),float(rc.top+s(3)),float(rc.right-rc.left-s(4)),float(rc.bottom-rc.top-s(6)));
+        if(selected) fillRound(g,selectColor(),255,band,scalef(w,10.f));
+        else if(hot) fillRound(g,fieldColor(),255,band,scalef(w,10.f));
+        const float cx=float(rc.left+s(22)), radius=scalef(w,9.f);
+        if(e.checked) { fillCircle(g,Accent,255,cx,cy,radius); drawTick(g,cx,cy,radius,scalef(w,1.8f)); }
+        else { gp::Pen ring(color(hot||selected?fg:muted,BYTE(hot||selected?200:150)),scalef(w,1.5f)); g.DrawEllipse(&ring,cx-radius+.75f,cy-radius+.75f,radius*2-1.5f,radius*2-1.5f); }
+        gp::GraphicsPath clip; roundPath(clip,thumb,scalef(w,7.f));
+        gp::SolidBrush blank(color(VideoBlack)); g.FillPath(&blank,&clip);
+        if(e.thumb) { g.SetClip(&clip); drawCover(g,*e.thumb,thumb); g.ResetClip(); }
+        if(!badge.empty()) fillRound(g,RGB(0,0,0),175,rectF(badgeRect),scalef(w,4.f));
+    }
+    if(!e.thumb) {
+        RECT t{int(thumb.X),int(thumb.Y),int(thumb.GetRight()),int(thumb.GetBottom())};
+        drawText(dc,propFont(w,L"GlimpseIcons"),RGB(110,110,122),L"\xE714",t,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    }
+    if(!badge.empty()) drawText(dc,smallFont,White,badge,badgeRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    const int x=int(thumb.GetRight())+s(14);
+    drawText(dc,propFont(w,L"GlimpseBold"),fg,e.info.name,{x,int(cy)-s(22),rc.right-s(12),int(cy)},DT_LEFT|DT_BOTTOM|DT_SINGLELINE|DT_END_ELLIPSIS);
+    drawText(dc,smallFont,muted,formatDate(e.info.modified)+L"  ·  "+formatSize(e.info.bytes),{x,int(cy)+s(3),rc.right-s(12),int(cy)+s(22)},DT_LEFT|DT_TOP|DT_SINGLELINE|DT_END_ELLIPSIS);
+    return CDRF_SKIPDEFAULT;
+}
+// Dashboard buttons: filter chips, a round play button, icon-only and text buttons.
+void drawLibraryButton(HWND w,DRAWITEMSTRUCT* d) {
+    const RECT rc=d->rcItem; const int bw=rc.right-rc.left, bh=rc.bottom-rc.top;
+    HDC mem=CreateCompatibleDC(d->hDC); HBITMAP bitmap=CreateCompatibleBitmap(d->hDC,bw,bh); auto oldBitmap=SelectObject(mem,bitmap);
+    const UINT id=d->CtlID;
+    const bool chip=id==LibAge||id==LibSize||id==LibLength||id==LibSort;
+    const bool circle=id==LibPlayPause, ghost=id==LibMute||id==LibCopy||id==LibReveal, redGhost=id==LibDeleteOne, danger=id==LibDelete;
+    RECT local{0,0,bw,bh}; fillRect(mem,local,chip?libraryBg():cardColor());
+    const bool disabled=(d->itemState&ODS_DISABLED)!=0, pressed=(d->itemState&ODS_SELECTED)!=0;
+    const bool hot=GetPropW(d->hwndItem,L"GlimpseHot")!=nullptr && !disabled;
+    const bool focus=(d->itemState&ODS_FOCUS)!=0 && !(d->itemState&ODS_NOFOCUSRECT);
+    const bool active=(id==LibAge&&filterAge!=AgeFilter::Any)||(id==LibSize&&filterSize!=SizeFilter::Any)||(id==LibLength&&filterLength!=LengthFilter::Any);
+    COLORREF fill=pressed?surfacePressed:hot?fieldHot():fieldColor(), ink=disabled?muted:fg; BYTE alpha=255;
+    if(chip&&active) { fill=selectColor(); ink=accentInk(); alpha=hot?255:230; }
+    if(circle) { fill=pressed?AccentPressed:hot?AccentHot:Accent; ink=White; if(disabled) alpha=110; }
+    if(ghost&&!hot&&!pressed) alpha=0;
+    if(redGhost) { if(hot||pressed) { fill=pressed?RecordPressed:RecordHot; ink=White; } else { alpha=0; ink=RecordRed; } }
+    if(danger) { fill=pressed?RecordPressed:hot?RecordHot:RecordRed; ink=White; if(disabled) { alpha=90; ink=dark?RGB(200,200,210):White; } }
+    const float radius=chip||circle?bh/2.f:scalef(w,8.f);
+    {
+        gp::Graphics g(mem); smooth(g);
+        if(alpha) fillRound(g,fill,alpha,gp::RectF(0,0,float(bw),float(bh)),radius);
+        if(focus) strokeRound(g,Accent,255,gp::RectF(1,1,float(bw-2),float(bh-2)),radius-1,scalef(w,1.5f));
+    }
+    wchar_t glyph=0;
+    switch(id) {
+    case LibPlayPause: glyph=player&&player->playing()?0xE769:0xE768; break; // Pause / Play
+    case LibMute: glyph=player&&player->muted()?0xE74F:0xE767; break;      // Mute / Volume
+    case LibCopy: case LibCopyOne: glyph=0xE8C8; break;                    // Copy
+    case LibReveal: case LibRevealOne: glyph=0xE838; break;                // FolderOpen
+    case LibDelete: case LibDeleteOne: glyph=0xE74D; break;                // Delete
+    case LibOpen: glyph=0xE8A7; break;                                     // OpenInNewWindow
+    case LibCheckAll: glyph=0xE73E; break;                                 // CheckMark
+    case LibCheckNone: glyph=0xE894; break;                                // Clear
+    }
+    auto text=windowText(d->hwndItem); HFONT font=panelFont(w), icons=propFont(w,L"GlimpseIcons");
+    if(chip) {
+        RECT t{scale(w,14),0,bw-scale(w,30),bh}; drawText(mem,font,ink,text,t,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+        RECT c{bw-scale(w,28),0,bw-scale(w,10),bh}; drawText(mem,propFont(w,L"GlimpseChevron"),ink,L"\xE70D",c,DT_CENTER|DT_VCENTER|DT_SINGLELINE); // ChevronDown
+    } else if(text.empty()) {
+        drawText(mem,icons,ink,std::wstring(1,glyph),local,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    } else {
+        std::wstring g=glyph?std::wstring(1,glyph):L"";
+        int gw=glyph?textSize(mem,icons,g).cx:0, gap=glyph?scale(w,8):0, tw=textSize(mem,font,text).cx;
+        int x=(bw-(gw+gap+tw))/2;
+        if(glyph) drawText(mem,icons,ink,g,{x,0,x+gw,bh},DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+        drawText(mem,font,ink,text,{x+gw+gap,0,bw,bh},DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    }
+    BitBlt(d->hDC,rc.left,rc.top,bw,bh,mem,0,0,SRCCOPY);
+    SelectObject(mem,oldBitmap); DeleteObject(bitmap); DeleteDC(mem);
+}
+
+// ---------- dashboard: window ----------
+void libraryFonts(HWND w,UINT dpi) {
+    renewFont(w,dpi);
+    replaceFont(w,L"GlimpseTitle",makeFont(26,dpi,FW_SEMIBOLD,fontFace));
+    replaceFont(w,L"GlimpseHero",makeFont(44,dpi,FW_NORMAL,iconFace));
+    replaceFont(w,L"GlimpseChevron",makeFont(10,dpi,FW_NORMAL,iconFace));
+    if(libraryList) { // row height follows the small image list's height
+        auto old=ListView_SetImageList(libraryList,ImageList_Create(1,MulDiv(RowHeight,dpi,96),ILC_COLOR32,1,0),LVSIL_SMALL);
+        if(old) ImageList_Destroy(old);
+    }
+}
 void layoutLibrary(HWND w) {
     if(!libraryList) return;
     RECT r; GetClientRect(w,&r); const int W=r.right, H=r.bottom;
     auto s=[&](int n) { return scale(w,n); };
     auto place=[&](UINT id,int x,int y,int cx,int cy) { SetWindowPos(GetDlgItem(w,id),nullptr,x,y,cx,cy,SWP_NOZORDER|SWP_NOACTIVATE); };
-    const int combos=s(172)+s(150)+s(158)+3*s(8);
-    place(LibSearch,s(16),s(16),std::max(s(120),W-s(32)-combos),s(30));
-    int x=std::max(s(144),W-s(16)-combos+s(8));
-    place(LibAge,x,s(16),s(172),s(300)); x+=s(180);
-    place(LibSize,x,s(16),s(150),s(300)); x+=s(158);
-    place(LibLength,x,s(16),s(158),s(300));
-    const int listTop=s(58), listHeight=std::max(s(80),H-listTop-s(104));
-    place(LibList,s(16),listTop,W-s(32),listHeight);
-    RECT lr; GetClientRect(libraryList,&lr);
-    int others=0; for(int c=1;c<4;++c) others+=ListView_GetColumnWidth(libraryList,c);
-    ListView_SetColumnWidth(libraryList,0,std::max(s(160),int(lr.right)-others));
-    int y=H-s(92);
-    place(LibCheckAll,s(16),y,s(150),s(30)); place(LibCheckNone,s(174),y,s(126),s(30));
-    place(LibStatus,s(316),y+s(5),std::max(s(40),W-s(332)),s(22));
-    y=H-s(50);
-    place(LibPlay,s(16),y,s(100),s(34)); place(LibCopy,s(124),y,s(100),s(34)); place(LibReveal,s(232),y,s(150),s(34));
-    place(LibRefresh,W-s(16)-s(128)-s(8)-s(112),y,s(112),s(34)); place(LibDelete,W-s(16)-s(128),y,s(128),s(34));
+    const int pad=s(24);
+    auto& L=libLayout;
+    const int searchW=std::min(s(340),W/3);
+    L.search={W-pad-searchW,s(26),W-pad,s(64)};
+    L.title={pad,s(16),L.search.left-s(16),s(54)};
+    L.subtitle={pad,s(54),L.search.left-s(16),s(78)};
+    place(LibSearch,L.search.left+s(42),L.search.top+(s(38)-s(22))/2,searchW-s(56),s(22));
+    int x=pad; const int chipY=s(94), chipH=s(34);
+    place(LibAge,x,chipY,s(168),chipH); x+=s(176);
+    place(LibSize,x,chipY,s(140),chipH); x+=s(148);
+    place(LibLength,x,chipY,s(164),chipH);
+    place(LibSort,W-pad-s(168),chipY,s(168),chipH);
+    const int top=s(146), bottom=H-pad;
+    const int listW=std::max(s(420),int((W-3*pad)*.45));
+    L.listCard={pad,top,pad+listW,bottom};
+    L.preview={pad*2+listW,top,W-pad,bottom};
+    // List card: rows above, the "several at once" bar below.
+    place(LibList,L.listCard.left+s(8),top+s(8),listW-s(16),bottom-top-s(76));
+    RECT lc; GetClientRect(libraryList,&lc); ListView_SetColumnWidth(libraryList,0,lc.right);
+    const int barY=bottom-s(56), right=L.listCard.right-s(12);
+    place(LibCheckAll,L.listCard.left+s(12),barY,s(112),s(36));
+    place(LibCheckNone,L.listCard.left+s(130),barY,s(88),s(36));
+    place(LibDelete,right-s(104),barY,s(104),s(36));
+    place(LibReveal,right-s(104)-s(44),barY,s(36),s(36));
+    place(LibCopy,right-s(104)-s(88),barY,s(36),s(36));
+    L.status={L.listCard.left+s(230),barY,right-s(104)-s(96),barY+s(36)};
+    // Preview card: video, playback row, title, actions.
+    const int pl=L.preview.left+s(16), pr=L.preview.right-s(16);
+    const int actionsY=bottom-s(16)-s(36);
+    const int metaY=actionsY-s(18)-s(20), nameY=metaY-s(26), controlsY=nameY-s(14)-s(40);
+    L.video={pl,L.preview.top+s(16),pr,std::max(int(L.preview.top)+s(120),controlsY-s(12))};
+    SetWindowPos(libraryVideo,nullptr,L.video.left,L.video.top,L.video.right-L.video.left,L.video.bottom-L.video.top,SWP_NOZORDER|SWP_NOACTIVATE);
+    place(LibPlayPause,pl,controlsY,s(40),s(40));
+    place(LibMute,pr-s(36),controlsY+s(2),s(36),s(36));
+    L.time={pr-s(36)-s(8)-s(96),controlsY,pr-s(44),controlsY+s(40)};
+    place(LibSeek,pl+s(48),controlsY+s(7),L.time.left-s(8)-pl-s(48),s(26));
+    L.name={pl,nameY,pr,nameY+s(24)};
+    L.meta={pl,metaY,pr,metaY+s(20)};
+    place(LibCopyOne,pl,actionsY,s(100),s(36));
+    place(LibRevealOne,pl+s(108),actionsY,s(150),s(36));
+    place(LibOpen,pl+s(266),actionsY,s(150),s(36));
+    place(LibDeleteOne,pr-s(36),actionsY,s(36),s(36));
+    InvalidateRect(w,nullptr,FALSE);
 }
-void refreshLibrary() { if(libraryWindow) { loadLibrary(); fillLibrary(); } }
+LRESULT CALLBACK listHoverProc(HWND l,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR) {
+    auto redraw=[&](int row) { if(row>=0) ListView_RedrawItems(l,row,row); };
+    if(msg==WM_MOUSEMOVE) {
+        LVHITTESTINFO hit{}; hit.pt={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        int row=ListView_HitTest(l,&hit);
+        if(row!=libraryHotRow) {
+            int old=libraryHotRow; libraryHotRow=row; redraw(old); redraw(row);
+            TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,l,0}; TrackMouseEvent(&track);
+        }
+    } else if(msg==WM_MOUSELEAVE) { int old=libraryHotRow; libraryHotRow=-1; redraw(old); }
+    else if(msg==WM_NCDESTROY) RemoveWindowSubclass(l,listHoverProc,3);
+    return DefSubclassProc(l,msg,wp,lp);
+}
+LRESULT CALLBACK videoProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    switch(msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(w,&ps); EndPaint(w,&ps); if(player) player->render(true); return 0; }
+    case WM_SIZE: if(player) player->resize(); return 0;
+    case WM_LBUTTONUP: if(player) { player->toggle(); InvalidateRect(GetDlgItem(libraryWindow,LibPlayPause),nullptr,FALSE); } return 0;
+    case WM_SETCURSOR: SetCursor(LoadCursorW(nullptr,IDC_HAND)); return TRUE;
+    }
+    return DefWindowProcW(w,msg,wp,lp);
+}
+void refreshLibrary() { if(libraryWindow) { loadLibrary(); fillLibrary(); startProbe(); } }
 void showLibrary() {
     if(libraryWindow) {
         if(IsIconic(libraryWindow)) ShowWindow(libraryWindow,SW_RESTORE);
@@ -1629,67 +1963,80 @@ void showLibrary() {
     constexpr DWORD style=WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN, exStyle=WS_EX_APPWINDOW;
     POINT point{}; GetCursorPos(&point); auto monitor=MonitorFromPoint(point,MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(mi)}; GetMonitorInfoW(monitor,&mi);
-    HWND w=CreateWindowExW(exStyle,L"GlimpseLibrary",L"Glimpse — Recent captures",style,
+    libBgBrush=CreateSolidBrush(libraryBg()); libCardBrush=CreateSolidBrush(cardColor()); libFieldBrush=CreateSolidBrush(fieldColor());
+    HWND w=CreateWindowExW(exStyle,L"GlimpseLibrary",L"Glimpse — Captures",style,
         mi.rcWork.left,mi.rcWork.top,LibraryWidth,LibraryHeight,nullptr,nullptr,instance,nullptr);
     if(!w) winrt::throw_last_error();
     libraryWindow=w; themeWindow(w);
+    if(win11) { COLORREF caption=libraryBg(); DwmSetWindowAttribute(w,35,&caption,sizeof(caption)); } // DWMWA_CAPTION_COLOR
     RECT r{0,0,scale(w,LibraryWidth),scale(w,LibraryHeight)};
     AdjustWindowRectExForDpi(&r,style,FALSE,exStyle,GetDpiForWindow(w));
     const int ww=std::min(int(r.right-r.left),int(mi.rcWork.right-mi.rcWork.left)), wh=std::min(int(r.bottom-r.top),int(mi.rcWork.bottom-mi.rcWork.top));
     SetWindowPos(w,nullptr,(mi.rcWork.left+mi.rcWork.right-ww)/2,(mi.rcWork.top+mi.rcWork.bottom-wh)/2,ww,wh,SWP_NOZORDER|SWP_NOACTIVATE);
 
-    auto search=child(w,L"EDIT",L"",LibSearch,0,0,100,30,ES_AUTOHSCROLL|WS_TABSTOP); darkControl(search);
-    SendMessageW(search,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"Search by name"));
-    auto combo=[&](UINT id,std::initializer_list<const wchar_t*> items) {
-        auto c=child(w,L"COMBOBOX",L"",id,0,0,100,300,CBS_DROPDOWNLIST|WS_TABSTOP|WS_VSCROLL);
-        for(auto item:items) SendMessageW(c,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(item));
-        SendMessageW(c,CB_SETCURSEL,0,0); darkControl(c);
-    };
-    // Item order matches AgeFilter, SizeFilter and LengthFilter in library.hpp.
-    combo(LibAge,{L"Any time",L"Last 24 hours",L"Last 7 days",L"Last 30 days",L"Older than 7 days",L"Older than 30 days"});
-    combo(LibSize,{L"Any size",L"Under 10 MB",L"10–100 MB",L"Over 100 MB"});
-    combo(LibLength,{L"Any length",L"Under 10 seconds",L"Under 1 minute",L"1–5 minutes",L"Over 5 minutes"});
+    auto search=child(w,L"EDIT",L"",LibSearch,0,0,100,22,ES_AUTOHSCROLL|WS_TABSTOP);
+    SendMessageW(search,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"Search captures"));
+    tip(button(w,ageLabels[0],LibAge,0,0,168,34),L"Show captures from a time range.");
+    tip(button(w,sizeLabels[0],LibSize,0,0,140,34),L"Show captures by file size.");
+    tip(button(w,lengthLabels[0],LibLength,0,0,164,34),L"Show captures by length. \"Under 10 seconds\" finds accidental recordings.");
+    tip(button(w,sortChoices[0].label,LibSort,0,0,168,34),L"Change the order.");
 
-    libraryList=child(w,WC_LISTVIEWW,L"",LibList,0,0,100,100,LVS_REPORT|LVS_SHOWSELALWAYS|WS_TABSTOP);
-    ListView_SetExtendedListViewStyle(libraryList,LVS_EX_CHECKBOXES|LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
-    if(dark) { SetWindowTheme(libraryList,L"DarkMode_Explorer",nullptr); SetWindowTheme(ListView_GetHeader(libraryList),L"DarkMode_ItemsView",nullptr); }
-    ListView_SetBkColor(libraryList,surface); ListView_SetTextBkColor(libraryList,surface); ListView_SetTextColor(libraryList,fg);
-    struct Column { const wchar_t* name; int width; int format; };
-    const Column columns[]{{L"Name",360,LVCFMT_LEFT},{L"Recorded",190,LVCFMT_LEFT},{L"Length",80,LVCFMT_RIGHT},{L"Size",100,LVCFMT_RIGHT}};
-    for(int c=0;c<4;++c) {
-        LVCOLUMNW col{}; col.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT; col.fmt=columns[c].format;
-        col.cx=scale(w,columns[c].width); col.pszText=const_cast<wchar_t*>(columns[c].name);
-        ListView_InsertColumn(libraryList,c,&col);
-    }
-    tip(button(w,L"Check all shown",LibCheckAll,0,0,150,30),L"Check every capture that matches the search and filters. Ctrl+A in the list does the same.");
-    button(w,L"Clear checks",LibCheckNone,0,0,126,30);
-    child(w,L"STATIC",L"",LibStatus,0,0,100,22,SS_NOPREFIX|SS_ENDELLIPSIS);
-    tip(button(w,L"Play",LibPlay,0,0,100),L"Play the highlighted capture in your video player. Double-click a row does the same.");
-    tip(button(w,L"Copy",LibCopy,0,0,100),L"Copy the checked captures (or the highlighted ones) to paste anywhere that accepts files. You can also drag rows out.");
-    button(w,L"Show in folder",LibReveal,0,0,150);
-    tip(button(w,L"Refresh",LibRefresh,0,0,112),L"Reload the captures folder (F5).");
-    tip(button(w,L"Delete",LibDelete,0,0,128),L"Move the checked captures (or the highlighted ones) to the Recycle Bin. Press Delete in the list for the same.");
+    libraryList=child(w,WC_LISTVIEWW,L"",LibList,0,0,100,100,LVS_REPORT|LVS_NOCOLUMNHEADER|LVS_SHOWSELALWAYS|WS_TABSTOP);
+    ListView_SetExtendedListViewStyle(libraryList,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
+    if(dark) SetWindowTheme(libraryList,L"DarkMode_Explorer",nullptr);
+    ListView_SetBkColor(libraryList,cardColor()); ListView_SetTextBkColor(libraryList,cardColor()); ListView_SetTextColor(libraryList,fg);
+    LVCOLUMNW column{}; column.mask=LVCF_WIDTH; column.cx=scale(w,400); ListView_InsertColumn(libraryList,0,&column);
+    SetWindowSubclass(libraryList,listHoverProc,3,0);
+    libraryFonts(w,GetDpiForWindow(w)); // after the list exists: sets its row height
 
-    loadLibrary(); layoutLibrary(w); fillLibrary();
+    tip(button(w,L"Select all",LibCheckAll,0,0,112,36),L"Check every capture that matches the search and filters (Ctrl+A in the list).");
+    button(w,L"Clear",LibCheckNone,0,0,88,36);
+    tip(button(w,L"",LibCopy,0,0,36,36),L"Copy the checked captures to paste anywhere that accepts files. You can also drag rows out.");
+    tip(button(w,L"",LibReveal,0,0,36,36),L"Show the checked captures in File Explorer.");
+    tip(button(w,L"Delete",LibDelete,0,0,104,36),L"Move the checked captures (or the highlighted ones) to the Recycle Bin.");
+
+    libraryVideo=CreateWindowExW(0,L"GlimpseVideo",nullptr,WS_CHILD|WS_CLIPSIBLINGS,0,0,10,10,w,reinterpret_cast<HMENU>(INT_PTR(LibVideo)),instance,nullptr);
+    tip(button(w,L"",LibPlayPause,0,0,40,40),L"Play or pause (Enter in the list, or click the video).");
+    auto seek=child(w,TRACKBAR_CLASSW,L"Position",LibSeek,0,0,100,26,WS_TABSTOP|TBS_HORZ|TBS_NOTICKS|TBS_BOTH);
+    SendMessageW(seek,TBM_SETRANGE,TRUE,MAKELPARAM(0,1000)); SendMessageW(seek,TBM_SETPAGESIZE,0,50);
+    tip(button(w,L"",LibMute,0,0,36,36),L"Mute or unmute the preview.");
+    button(w,L"Copy",LibCopyOne,0,0,100,36);
+    button(w,L"Show in folder",LibRevealOne,0,0,150,36);
+    tip(button(w,L"Open in player",LibOpen,0,0,150,36),L"Open this capture in your usual video player.");
+    tip(button(w,L"",LibDeleteOne,0,0,36,36),L"Move this capture to the Recycle Bin.");
+
+    loadLibrary(); layoutLibrary(w); fillLibrary(); updatePreviewControls();
     ShowWindow(w,SW_SHOWNORMAL); SetForegroundWindow(w); SetFocus(libraryList);
+    SetTimer(w,LibTick,16,nullptr);
+    startProbe();
 }
-LRESULT libraryNotify(NMHDR* header) {
+LRESULT libraryNotify(HWND w,NMHDR* header) {
+    if(header->idFrom==LibSeek && header->code==NM_CUSTOMDRAW) return drawSlider(w,reinterpret_cast<NMCUSTOMDRAW*>(header));
     if(header->idFrom!=LibList) return 0;
     switch(header->code) {
+    case NM_CUSTOMDRAW: return drawLibraryRow(reinterpret_cast<NMLVCUSTOMDRAW*>(header));
+    case LVN_GETEMPTYMARKUP: {
+        auto markup=reinterpret_cast<NMLVEMPTYMARKUP*>(header); markup->dwFlags=EMF_CENTERED;
+        auto text=library.empty()?L"No captures yet. Press "+hotkeyText(config.hotkey)+L" to record one.":std::wstring(L"No captures match the search and filters.");
+        wcsncpy_s(markup->szMarkup,text.c_str(),_TRUNCATE); return TRUE;
+    }
     case LVN_ITEMCHANGED: {
         auto change=reinterpret_cast<NMLISTVIEW*>(header);
-        if(libraryFilling || !(change->uChanged&LVIF_STATE)) return 0;
-        if(change->iItem>=0 && size_t(change->iItem)<libraryShown.size() && ((change->uNewState^change->uOldState)&LVIS_STATEIMAGEMASK))
-            library[libraryShown[change->iItem]].checked=((change->uNewState&LVIS_STATEIMAGEMASK)>>12)==2;
-        updateLibraryStatus(); return 0;
+        if(libraryFilling || !(change->uChanged&LVIF_STATE) || !((change->uNewState^change->uOldState)&(LVIS_SELECTED|LVIS_FOCUSED))) return 0;
+        updateLibraryStatus();
+        if(!syncPending) { syncPending=true; PostMessageW(w,WM_LIBRARY_SYNC,0,0); }
+        return 0;
     }
-    case LVN_COLUMNCLICK: {
-        auto key=SortKey(reinterpret_cast<NMLISTVIEW*>(header)->iSubItem);
-        if(key==librarySort) libraryDescending=!libraryDescending;
-        else { librarySort=key; libraryDescending=key!=SortKey::Name; }
-        fillLibrary(); return 0;
+    case NM_CLICK: {
+        auto click=reinterpret_cast<NMITEMACTIVATE*>(header);
+        if(click->iItem>=0 && click->ptAction.x<scale(w,40)) toggleChecks({click->iItem});
+        return 0;
     }
-    case NM_DBLCLK: if(reinterpret_cast<NMITEMACTIVATE*>(header)->iItem>=0) playCapture(); return 0;
+    case NM_DBLCLK: {
+        auto click=reinterpret_cast<NMITEMACTIVATE*>(header);
+        if(click->iItem>=0 && size_t(click->iItem)<libraryShown.size() && click->ptAction.x>=scale(w,40)) openExternally(library[libraryShown[click->iItem]].path);
+        return 0;
+    }
     case LVN_BEGINDRAG: {
         int row=reinterpret_cast<NMLISTVIEW*>(header)->iItem;
         if(row<0 || size_t(row)>=libraryShown.size()) return 0;
@@ -1699,9 +2046,13 @@ LRESULT libraryNotify(NMHDR* header) {
     }
     case LVN_KEYDOWN: {
         auto key=reinterpret_cast<NMLVKEYDOWN*>(header)->wVKey;
-        if(key==VK_DELETE) deleteCaptures();
+        if(key==VK_DELETE) deleteCaptures(libraryTargets());
         else if(key==VK_F5) refreshLibrary();
         else if(key=='A' && GetKeyState(VK_CONTROL)<0) checkShown(true);
+        else if(key==VK_SPACE) {
+            std::vector<int> rows; for(int row=-1;(row=ListView_GetNextItem(libraryList,row,LVNI_SELECTED))!=-1;) rows.push_back(row);
+            toggleChecks(rows);
+        }
         return 0;
     }
     }
@@ -1711,60 +2062,110 @@ LRESULT CALLBACK libraryProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     switch(msg) {
     case WM_CREATE:
         SetPropW(w,L"GlimpseDpi",reinterpret_cast<HANDLE>(UINT_PTR(GetDpiForWindow(w))));
-        renewFont(w,GetDpiForWindow(w)); return 0;
+        libraryFonts(w,GetDpiForWindow(w)); return 0;
     case WM_SIZE: layoutLibrary(w); return 0;
     case WM_GETMINMAXINFO: {
         RECT r{0,0,scale(w,LibraryMinWidth),scale(w,LibraryMinHeight)};
         AdjustWindowRectExForDpi(&r,WS_OVERLAPPEDWINDOW,FALSE,WS_EX_APPWINDOW,GetDpiForWindow(w));
-        auto info=reinterpret_cast<MINMAXINFO*>(lp);
-        info->ptMinTrackSize={r.right-r.left,r.bottom-r.top}; return 0;
+        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize={r.right-r.left,r.bottom-r.top}; return 0;
     }
     case WM_DPICHANGED: {
-        UINT oldDpi=UINT(reinterpret_cast<UINT_PTR>(GetPropW(w,L"GlimpseDpi"))); if(!oldDpi) oldDpi=96;
-        UINT newDpi=HIWORD(wp);
-        SetPropW(w,L"GlimpseDpi",reinterpret_cast<HANDLE>(UINT_PTR(newDpi)));
-        renewFont(w,newDpi);
-        if(libraryList) for(int c=1;c<4;++c) ListView_SetColumnWidth(libraryList,c,MulDiv(ListView_GetColumnWidth(libraryList,c),newDpi,oldDpi));
+        UINT dpi=HIWORD(wp);
+        SetPropW(w,L"GlimpseDpi",reinterpret_cast<HANDLE>(UINT_PTR(dpi)));
+        libraryFonts(w,dpi);
         auto r=reinterpret_cast<RECT*>(lp);
         SetWindowPos(w,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
-        layoutLibrary(w); InvalidateRect(w,nullptr,TRUE); return 0;
+        layoutLibrary(w); return 0;
     }
+    case WM_TIMER:
+        if(wp==LibTick) tickPreview();
+        else if(wp==LibRefill) { KillTimer(w,LibRefill); fillLibrary(); }
+        return 0;
+    case WM_LIBRARY_SYNC: syncPreview(); return 0;
+    case WM_PREVIEW_EVENT:
+        if(!player || !player->isCurrent(lp)) return 0;
+        if(PreviewPlayer::isError(wp)) previewError=true;
+        if(PreviewPlayer::isSeeked(wp)) player->render(true);
+        updatePreviewControls(); tickPreview(); return 0;
+    case WM_HSCROLL:
+        if(reinterpret_cast<HWND>(lp)==GetDlgItem(w,LibSeek) && player) {
+            const int code=LOWORD(wp);
+            scrubbing=code==TB_THUMBTRACK;
+            double at=double(SendMessageW(reinterpret_cast<HWND>(lp),TBM_GETPOS,0,0))/1000*player->duration();
+            if(code!=TB_ENDTRACK) player->seek(at);
+            InvalidateRect(reinterpret_cast<HWND>(lp),nullptr,FALSE);
+        } return 0;
     case WM_COMMAND: {
         const UINT id=LOWORD(wp), code=HIWORD(wp);
-        if(id==LibSearch) { if(code==EN_CHANGE) fillLibrary(); return 0; }
-        if(id==LibAge||id==LibSize||id==LibLength) { if(code==CBN_SELCHANGE) fillLibrary(); return 0; }
+        if(id==LibSearch) {
+            if(code==EN_CHANGE) fillLibrary();
+            if(code==EN_SETFOCUS||code==EN_KILLFOCUS) InvalidateRect(w,&libLayout.search,FALSE);
+            return 0;
+        }
+        auto one=[&]{ std::vector<size_t> t; for(size_t i=0;i<library.size();++i) if(library[i].path==previewPath) t.push_back(i); return t; };
         switch(id) {
-        case IDOK: if(GetFocus()==libraryList) playCapture(); break; // Enter in the list
+        case IDOK: if(GetFocus()==libraryList&&player) { player->toggle(); updatePreviewControls(); } break; // Enter in the list
         case IDCANCEL: DestroyWindow(w); break;
-        case LibPlay: playCapture(); break;
+        case LibAge: case LibSize: case LibLength: case LibSort: chipMenu(id); break;
+        case LibPlayPause: if(player) player->toggle(); updatePreviewControls(); break;
+        case LibMute: if(player) player->mute(!player->muted()); updatePreviewControls(); break;
+        case LibOpen: if(!previewPath.empty()) openExternally(previewPath); break;
+        case LibCopyOne: if(!previewPath.empty() && !copyFiles(w,{previewPath})) error(L"The clipboard is busy. Try Copy again in a moment.",w); break;
+        case LibRevealOne: if(!previewPath.empty()) openFolder(previewPath); break;
+        case LibDeleteOne: deleteCaptures(one()); break;
         case LibCopy: {
             auto files=libraryPaths(libraryTargets());
             if(!files.empty() && !copyFiles(w,files)) error(L"The clipboard is busy. Try Copy again in a moment, or drag the rows out.",w);
             break;
         }
         case LibReveal: { auto files=libraryPaths(libraryTargets()); if(!files.empty()) revealFiles(files); break; }
-        case LibDelete: deleteCaptures(); break;
-        case LibRefresh: refreshLibrary(); break;
+        case LibDelete: deleteCaptures(libraryTargets()); break;
         case LibCheckAll: checkShown(true); break;
         case LibCheckNone: checkShown(false); break;
         }
         return 0;
     }
-    case WM_NOTIFY: return libraryNotify(reinterpret_cast<NMHDR*>(lp));
-    case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: {
-        HDC dc=reinterpret_cast<HDC>(wp); SetTextColor(dc,GetDlgCtrlID(reinterpret_cast<HWND>(lp))==int(LibStatus)?muted:fg);
-        SetBkColor(dc,bg); return reinterpret_cast<LRESULT>(background);
+    case WM_NOTIFY: return libraryNotify(w,reinterpret_cast<NMHDR*>(lp));
+    case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: { // the seek bar sits on the preview card
+        HDC dc=reinterpret_cast<HDC>(wp); SetTextColor(dc,fg); SetBkColor(dc,cardColor()); return reinterpret_cast<LRESULT>(libCardBrush);
     }
-    case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: {
-        HDC dc=reinterpret_cast<HDC>(wp); SetTextColor(dc,fg); SetBkColor(dc,surface); return reinterpret_cast<LRESULT>(fieldBrush);
+    case WM_CTLCOLOREDIT: {
+        HDC dc=reinterpret_cast<HDC>(wp); SetTextColor(dc,fg); SetBkColor(dc,fieldColor()); return reinterpret_cast<LRESULT>(libFieldBrush);
     }
-    case WM_ERASEBKGND: { RECT r; GetClientRect(w,&r); FillRect(reinterpret_cast<HDC>(wp),&r,background); return 1; }
-    case WM_DRAWITEM: drawButton(w,reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc=BeginPaint(w,&ps); RECT r; GetClientRect(w,&r);
+        HDC buffer{}; HPAINTBUFFER pb=BeginBufferedPaint(dc,&r,BPBF_COMPATIBLEBITMAP,nullptr,&buffer);
+        if(pb) { paintLibrary(w,buffer,r); EndBufferedPaint(pb,TRUE); } else paintLibrary(w,dc,r);
+        EndPaint(w,&ps); return 0;
+    }
+    case WM_DRAWITEM: drawLibraryButton(w,reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
     case WM_CLOSE: DestroyWindow(w); return 0;
-    case WM_DESTROY: libraryWindow=nullptr; libraryList=nullptr; library.clear(); libraryShown.clear(); return 0;
-    case WM_NCDESTROY: dropFonts(w); RemovePropW(w,L"GlimpseDpi"); break;
+    case WM_DESTROY:
+        ++probeGeneration; KillTimer(w,LibTick); KillTimer(w,LibRefill);
+        player.reset(); playerFailed=false; previewPath.clear(); previewError=false;
+        libraryWindow=nullptr; libraryList=nullptr; libraryVideo=nullptr; libraryHotRow=-1;
+        library.clear(); libraryShown.clear();
+        for(HBRUSH* b:{&libBgBrush,&libCardBrush,&libFieldBrush}) if(*b) { DeleteObject(*b); *b=nullptr; }
+        return 0;
+    case WM_NCDESTROY:
+        dropFonts(w); RemovePropW(w,L"GlimpseDpi");
+        for(auto name:{L"GlimpseTitle",L"GlimpseHero",L"GlimpseChevron"}) if(auto f=RemovePropW(w,name)) DeleteObject(f);
+        break;
     }
     return DefWindowProcW(w,msg,wp,lp);
+}
+void libraryProbed(const ProbeResult& r) {
+    if(!libraryWindow || r.generation!=probeGeneration) return;
+    for(auto& e:library) if(e.path==r.path && e.info.bytes==r.bytes && e.info.modified==r.modified) {
+        e.probed=true; e.info.seconds=r.seconds;
+        if(r.thumb) if(auto b=gp::Bitmap::FromHBITMAP(r.thumb,nullptr)) { e.thumb.reset(b); if(e.thumb->GetLastStatus()!=gp::Ok) e.thumb.reset(); }
+        // Lengths change what the length filter and sort show; batch those refills.
+        if(filterLength!=LengthFilter::Any||librarySort==SortKey::Length) SetTimer(libraryWindow,LibRefill,250,nullptr);
+        else redrawEntry(e.path);
+        if(e.path==previewPath) InvalidateRect(libraryWindow,&libLayout.meta,FALSE);
+        return;
+    }
 }
 LRESULT CALLBACK frameProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_NCHITTEST) return HTTRANSPARENT;
@@ -1792,6 +2193,10 @@ LRESULT CALLBACK mainProc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         }
         return 0;
     case WM_COMMAND: handleCommand(w,LOWORD(wp)); return 0;
+    case WM_LIBRARY_PROBED: {
+        std::unique_ptr<ProbeResult> result(reinterpret_cast<ProbeResult*>(lp));
+        libraryProbed(*result); if(result->thumb) DeleteObject(result->thumb); return 0;
+    }
     case WM_CAPTURE_STARTED:
         if(state==State::Starting) {
             state=State::Recording; animationStart=GetTickCount64();
@@ -1910,6 +2315,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR,int) {
         cls.lpszClassName=L"GlimpseFrame"; cls.lpfnWndProc=guardedProc<frameProc>; RegisterClassExW(&cls);
         cls.lpszClassName=L"GlimpsePanel"; cls.lpfnWndProc=guardedProc<panelProc>; cls.hbrBackground=background; RegisterClassExW(&cls);
         cls.lpszClassName=L"GlimpseLibrary"; cls.lpfnWndProc=guardedProc<libraryProc>; RegisterClassExW(&cls);
+        cls.lpszClassName=L"GlimpseVideo"; cls.lpfnWndProc=guardedProc<videoProc>; cls.hbrBackground=nullptr; RegisterClassExW(&cls);
         mainWindow=CreateWindowExW(WS_EX_TOOLWINDOW,L"GlimpseMain",L"Glimpse",WS_POPUP,0,0,0,0,nullptr,nullptr,h,nullptr);
         if(!mainWindow) winrt::throw_last_error();
         WTSRegisterSessionNotification(mainWindow,NOTIFY_FOR_THIS_SESSION);
@@ -1929,6 +2335,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR,int) {
         }
     } catch(winrt::hresult_error const& e) { error(e.message().c_str()); }
     catch(std::exception const& e) { std::string m=e.what(); error(std::wstring(m.begin(),m.end())); }
+    if(libraryWindow) DestroyWindow(libraryWindow); // frees its GDI+ thumbnails before GDI+ shuts down
     recorder.stop(); recorder.join();
     if(uiFont) DeleteObject(uiFont);
     if(background) DeleteObject(background);

@@ -1,4 +1,4 @@
-# Glimpse 0.5.0
+# Glimpse 0.6.0
 
 A small, local Windows region recorder for Noisewater Labs. Native C++20 / Win32,
 Windows.Graphics.Capture, Direct3D 11 and Media Foundation. No browser runtime,
@@ -75,10 +75,11 @@ has already been encoded.
 Right-click the tray icon for New Recording, Recent Captures (last ten), Open
 Captures Folder, Settings, Check for updates, or Exit. Clicking a recent capture opens its share
 panel. **View recent captures…** opens a dashboard of every
-capture in the folder: search by name, filter by age, size and length, sort by
-any column, and tick checkboxes to copy, drag out, show in Explorer or delete
-several at once (deleted captures go to the Recycle Bin). Double-click or
-**Play** opens a capture in your video player. **Check for updates** asks GitHub for the latest release (sending only a
+capture in the folder, with thumbnails and a built-in preview player (play,
+pause, seek, mute). Search by name, filter by age, size and length, change the
+order, and tick the round checkboxes to copy, drag out, show in Explorer or
+delete several at once (deleted captures go to the Recycle Bin). Double-click or
+**Open in player** opens a capture in your usual video player. **Check for updates** asks GitHub for the latest release (sending only a
 "Glimpse/version" user agent). Glimpse also does this quietly 15 seconds after it
 starts and only speaks up, with a clickable tray notification, when there's a
 newer version. If it's newer, click **Yes** to install it: Glimpse

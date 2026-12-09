@@ -111,3 +111,9 @@ and a representative capture. No rows above are marked passed in this delivery.
   closes the panel. A file open in a player reports Windows' own error and stays.
 - Copy and drag several checked rows into Explorer and an upload box.
 - Play, double-click and Enter open the highlighted capture.
+- Preview: select a capture (first frame shows), play, pause, seek by dragging
+  and clicking the bar, mute, play to the end and play again; switch captures
+  while playing; resize the window and move it between monitors while playing.
+  Delete the previewed capture: it must go to the Recycle Bin (no "file in use").
+- Thumbnails and length badges fill in after opening a folder with 100+ captures;
+  the window stays responsive meanwhile.
